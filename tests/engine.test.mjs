@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
 import {
   initialState, stateFromFen, legalMoves, applyMove, gameStatus,
-  moveToSan, squareIndex, findBestMove, positionKey, timeoutResult,
+  moveToSan, squareIndex, findBestMove, findMoveForElo, eloConfig, positionKey, timeoutResult,
 } from '../src/chess/engine.js'
+import {
+  STORY_OPPONENTS, STORY_CHAPTERS, applyStoryWin, mergeStory, playerTitle, totalStoryStars,
+} from '../src/story.js'
+import { STORY_DIALOGUE } from '../src/story-dialogue.js'
+import { COUNTRIES, flagEmoji, validUsername } from '../src/profile.js'
 
 let passed = 0
 function check(name, fn) {
@@ -233,5 +238,74 @@ check('semua bidak gerak dan tangkap sesuai aturan', () => {
   const bishop = stateFromFen('4k3/8/8/8/8/8/8/2B1K3 w - - 0 1')
   assert.equal(legalMoves(bishop).filter((m) => m.from === squareIndex('c1')).length, 7)
 })
+
+check('pemetaan Elo naik bertahap dan blunder hilang di Elo tinggi', () => {
+  const low = eloConfig(400)
+  const mid = eloConfig(1200)
+  const high = eloConfig(2000)
+  const boss = eloConfig(2600)
+  assert.ok(low.maxDepth < mid.maxDepth)
+  assert.ok(mid.timeMs < high.timeMs)
+  assert.ok(low.blunderChance > mid.blunderChance)
+  assert.equal(high.blunderChance, 0)
+  assert.equal(boss.blunderChance, 0)
+  assert.ok(boss.timeMs <= 1500)
+})
+
+check('AI Elo tinggi tetap mengambil menteri gratis dan mat dalam satu', () => {
+  const queen = stateFromFen('4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1')
+  assert.equal(findMoveForElo(queen, 2000, () => 0.5).move.to, squareIndex('d5'))
+  const mate = stateFromFen('6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1')
+  const move = findMoveForElo(mate, 2600, () => 0.5).move
+  assert.equal(gameStatus(applyMove(mate, move)).reason, 'checkmate')
+})
+
+check('story 16 lawan berurutan, Elo naik pelan, unlock satu-satu', () => {
+  assert.equal(STORY_OPPONENTS.length, 16)
+  assert.equal(STORY_CHAPTERS.length, 5)
+  for (let i = 1; i < STORY_OPPONENTS.length; i++) {
+    const gap = STORY_OPPONENTS[i].elo - STORY_OPPONENTS[i - 1].elo
+    assert.ok(gap >= 100 && gap <= 200, `gap Elo lawan ${i + 1}`)
+  }
+  assert.equal(STORY_OPPONENTS[15].elo, 2600)
+  let progress = { unlocked: 1, stars: {} }
+  progress = applyStoryWin(progress, 1, 2)
+  assert.equal(progress.unlocked, 2)
+  assert.equal(progress.stars[1], 2)
+  progress = applyStoryWin(progress, 1, 1)
+  assert.equal(progress.stars[1], 2)
+  const merged = mergeStory(progress, { unlocked: 5, stars: { 2: 3 } })
+  assert.equal(merged.unlocked, 5)
+  assert.equal(totalStoryStars(merged), 5)
+  assert.equal(playerTitle({ unlocked: 16, stars: Object.fromEntries(STORY_OPPONENTS.map((o) => [o.id, 1])) }, 'id'), 'Grandmaster')
+})
+
+check('dialog story lengkap dua bahasa untuk semua lawan', () => {
+  for (const opponent of STORY_OPPONENTS) {
+    const dialogue = STORY_DIALOGUE[opponent.id]
+    assert.ok(dialogue, opponent.name)
+    assert.ok(dialogue.intro.length >= 4 && dialogue.intro.length <= 6, opponent.name)
+    assert.ok(dialogue.win.length >= 2, opponent.name)
+    assert.ok(dialogue.lose.length >= 2, opponent.name)
+    assert.ok(dialogue.draw.length >= 2, opponent.name)
+    for (const phase of ['intro', 'win', 'lose', 'draw']) {
+      for (const [speaker, idText, enText] of dialogue[phase]) {
+        assert.ok(['chezzy', 'opponent', 'player'].includes(speaker))
+        assert.ok(idText.length >= 3 && enText.length >= 3)
+      }
+    }
+  }
+})
+
+check('username dan flag tervalidasi', () => {
+  assert.equal(validUsername('Pemain_Retro99'), true)
+  assert.equal(validUsername('ab'), false)
+  assert.equal(validUsername('nama pakai spasi'), false)
+  assert.equal(validUsername('x'.repeat(17)), false)
+  assert.ok(COUNTRIES.length >= 24)
+  assert.equal(COUNTRIES[0].code, 'ID')
+  assert.equal(flagEmoji('ID'), '🇮🇩')
+})
+
 
 console.log(`\n${passed} tes lolos semua.`)
