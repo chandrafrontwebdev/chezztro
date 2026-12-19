@@ -5,10 +5,13 @@ import {
 } from './chess/engine.js'
 import {
   STORY_CHAPTERS, STORY_OPPONENTS, emptyStory, normalizeStory, mergeStory,
-  applyStoryWin, totalStoryStars, playerTitle,
+  applyStoryWin, totalStoryStars, playerTitle, storyTimeControl,
 } from './story.js'
 import { STORY_DIALOGUE } from './story-dialogue.js'
-import { COUNTRIES, flagEmoji, validUsername } from './profile.js'
+import { COUNTRIES, flagEmoji, validUsername, AVATAR_TEMPLATES, validAvatarId } from './profile.js'
+import PlayerAvatar from './avatar.jsx'
+import { classifyMove, summarizeClassifications, MOVE_CLASSES } from './chess/classify.js'
+import { stateFromFen, squareIndex } from './chess/engine.js'
 import { playSound, setMuted } from './sound.js'
 import { TEXT, startingLang } from './i18n.js'
 import { onAuthStateChanged, signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth'
@@ -89,7 +92,8 @@ export default function App() {
   const [result, setResult] = useState(null)
   const [viewIndex, setViewIndex] = useState(null)
   const [clocks, setClocks] = useState({ w: 0, b: 0 })
-  const [confirmResign, setConfirmResign] = useState(false)
+  const [confirmAction, setConfirmAction] = useState(null)
+  const [classifications, setClassifications] = useState([])
   const [drawOfferFrom, setDrawOfferFrom] = useState(null)
   const [notice, setNotice] = useState('')
   const [pgnCopied, setPgnCopied] = useState(false)
@@ -114,14 +118,20 @@ export default function App() {
   const [storyDialog, setStoryDialog] = useState(null)
   const [dialogChars, setDialogChars] = useState(0)
   const [profileEditorOpen, setProfileEditorOpen] = useState(false)
-  const [profileForm, setProfileForm] = useState({ username: '', flag: 'ID' })
+  const [guestAvatar, setGuestAvatar] = useState(() => {
+    try {
+      const saved = localStorage.getItem('chezztro-avatar')
+      return validAvatarId(saved) ? saved : AVATAR_TEMPLATES[0].id
+    } catch { return AVATAR_TEMPLATES[0].id }
+  })
+  const [profileForm, setProfileForm] = useState({ username: '', flag: 'ID', avatar: AVATAR_TEMPLATES[0].id })
   const [profileError, setProfileError] = useState('')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [screenNotice, setScreenNotice] = useState('')
   const [screen, setScreen] = useState(() => {
     const params = new URLSearchParams(window.location.search)
     if (params.get('demo') === 'adventure' || params.get('demo') === 'story' || params.get('demo') === 'story-dialog') return 'adventure'
-    if (params.get('play') === 'guest') return 'game'
+    if (params.get('play') === 'guest' || ['brilliant', 'blunder', 'confirm', 'captured'].includes(params.get('demo'))) return 'game'
     return 'landing'
   })
   const [user, setUser] = useState(null)
@@ -137,6 +147,9 @@ export default function App() {
   const aiRequestRef = useRef(0)
   const gameGenerationRef = useRef(0)
   const profilePromptedRef = useRef(null)
+  const classifyWorkerRef = useRef(null)
+  const classifyQueueRef = useRef(Promise.resolve())
+  const confirmCallbackRef = useRef(null)
 
   const liveState = positions[positions.length - 1]
   const shownIndex = viewIndex === null ? positions.length - 1 : viewIndex
@@ -152,6 +165,8 @@ export default function App() {
   const legalNow = useMemo(() => (gameOver ? [] : legalMoves(liveState)), [liveState, gameOver])
   const targetsFromSelected = selected === null ? [] : legalNow.filter((move) => move.from === selected)
   const lastMove = shownIndex > 0 ? movesPlayed[shownIndex - 1] : null
+  const lastClass = shownIndex > 0 ? classifications[shownIndex - 1] : null
+  const classSummary = useMemo(() => summarizeClassifications(classifications), [classifications])
   const captured = useMemo(() => capturedInfo(shownState.board), [shownState])
   const evalCp = useMemo(() => evaluate(shownState), [shownState])
   const whiteShare = 50 + 50 * (2 / (1 + Math.exp(-0.004 * Math.max(-1500, Math.min(1500, evalCp)))) - 1)
@@ -169,13 +184,49 @@ export default function App() {
 
   const googleName = user?.displayName || ''
   const googleAvatar = user?.photoURL || ''
+  const selectedAvatar = validAvatarId(profile?.avatar) ? profile.avatar : guestAvatar
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('demo') === 'story-dialog') {
-      setStoryDialog({ opponent: STORY_OPPONENTS[0], phase: 'intro', lineIndex: 0 })
+    const demoParam = new URLSearchParams(window.location.search).get('demo')
+    if (demoParam === 'story-dialog' || demoParam === 'story-dialog-player') {
+      const lineIndex = demoParam === 'story-dialog-player'
+        ? STORY_DIALOGUE[STORY_OPPONENTS[0].id].intro.findIndex((line) => line[0] === 'player')
+        : 0
+      setProfile((prev) => prev || { username: 'Chano', flag: 'ID', avatar: 'kopi-pagi' })
+      setStoryDialog({ opponent: STORY_OPPONENTS[0], phase: 'intro', lineIndex: Math.max(0, lineIndex) })
+    }
+    if (demoParam === 'captured') {
+      const demoState = stateFromFen('7k/p1pbr3/2p5/8/8/2B4P/P1P3P1/b1B4K w - - 0 1')
+      setSetup((prev) => ({ ...prev, mode: 'story', stageId: 2, elo: 450, minutes: 10, increment: 2 }))
+      setConfig((prev) => ({ ...prev, mode: 'story', stageId: 2, elo: 450, minutes: 10, increment: 2 }))
+      setProfile((prev) => prev || { username: 'Chano', flag: 'ID', avatar: 'kopi-pagi' })
+      setPositions([demoState])
+      setClocks({ w: 10 * 60000, b: 10 * 60000 })
+    }
+    const demo = new URLSearchParams(window.location.search).get('demo')
+    if (demo === 'brilliant' || demo === 'blunder') {
+      const before = demo === 'brilliant'
+        ? stateFromFen('r1bq1rk1/ppp2ppp/2n1pn2/3p4/3P4/2NBPN2/PP3PPP/R1BQ1RK1 w - - 0 1')
+        : stateFromFen('4k3/8/2p5/8/8/8/8/3QK3 w - - 0 1')
+      const uci = demo === 'brilliant' ? ['d3', 'h7'] : ['d1', 'd5']
+      const move = legalMoves(before).find(
+        (m) => m.from === squareIndex(uci[0]) && m.to === squareIndex(uci[1]),
+      )
+      if (move) {
+        setSetup((prev) => ({ ...prev, mode: '2p' }))
+        setConfig((prev) => ({ ...prev, mode: '2p' }))
+        const san = moveToSan(before, move)
+        setPositions([before, applyMove(before, move)])
+        setSans([san])
+        setMovesPlayed([move])
+        setClassifications([classifyMove(before, move, 12)])
+      }
+    }
+    if (demo === 'confirm') {
+      setConfirmAction('draw')
     }
     if (new URLSearchParams(window.location.search).get('demo') === 'profile') {
-      setProfileForm({ username: 'PemainRetro', flag: 'ID' })
+      setProfileForm({ username: 'PemainRetro', flag: 'ID', avatar: 'kepang-dua' })
       setProfileEditorOpen(true)
     }
   }, [])
@@ -201,13 +252,39 @@ export default function App() {
     }
   }
 
+  function askConfirm(kind, action) {
+    confirmCallbackRef.current = action
+    setConfirmAction(kind)
+  }
+
+  function closeConfirm() {
+    confirmCallbackRef.current = null
+    setConfirmAction(null)
+  }
+
+  function runConfirmed() {
+    const action = confirmCallbackRef.current
+    closeConfirm()
+    if (action) action()
+  }
+
+  useEffect(() => {
+    if (!confirmAction) return undefined
+    const onKey = (event) => {
+      if (event.key === 'Escape') closeConfirm()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [confirmAction])
+
   useEffect(() => onAuthStateChanged(auth, (nextUser) => {
     setUser(nextUser)
   }), [])
 
   useEffect(() => {
     if (!user) {
-      setProfile(null)
+      const demo = new URLSearchParams(window.location.search).get('demo')
+      if (!demo) setProfile(null)
       return undefined
     }
     let alive = true
@@ -217,6 +294,10 @@ export default function App() {
         if (snapshot.exists()) {
           const data = snapshot.data()
           setProfile(data)
+          if (validAvatarId(data.avatar)) {
+            setGuestAvatar(data.avatar)
+            try { localStorage.setItem('chezztro-avatar', data.avatar) } catch {}
+          }
           const merged = mergeStory(loadJson('chezztro-story', loadJson('chezztro-adventure', emptyStory())), data.story || data.adventure)
           setAdventure(merged)
           localStorage.setItem('chezztro-story', JSON.stringify(merged))
@@ -225,7 +306,7 @@ export default function App() {
           }
           if (!data.username && profilePromptedRef.current !== user.uid) {
             profilePromptedRef.current = user.uid
-            setProfileForm({ username: '', flag: data.flag || 'ID' })
+            setProfileForm({ username: '', flag: data.flag || 'ID', avatar: validAvatarId(data.avatar) ? data.avatar : guestAvatar })
             setProfileError('')
             setProfileEditorOpen(true)
           }
@@ -234,6 +315,7 @@ export default function App() {
         const fresh = {
           username: null,
           flag: null,
+          avatar: guestAvatar,
           story: normalizeStory(loadJson('chezztro-story', loadJson('chezztro-adventure', emptyStory()))),
           displayName: googleName || null,
           photoURL: googleAvatar || null,
@@ -251,7 +333,7 @@ export default function App() {
           setAdventure(fresh.story)
           if (profilePromptedRef.current !== user.uid) {
             profilePromptedRef.current = user.uid
-            setProfileForm({ username: '', flag: 'ID' })
+            setProfileForm({ username: '', flag: 'ID', avatar: guestAvatar })
             setProfileError('')
             setProfileEditorOpen(true)
           }
@@ -289,7 +371,7 @@ export default function App() {
   }
 
   function openProfileEditor() {
-    setProfileForm({ username: profile?.username || '', flag: profile?.flag || 'ID' })
+    setProfileForm({ username: profile?.username || '', flag: profile?.flag || 'ID', avatar: selectedAvatar })
     setProfileError('')
     setProfileEditorOpen(true)
   }
@@ -300,7 +382,9 @@ export default function App() {
       setProfileError(t.usernameInvalid)
       return
     }
-    const identity = { username, flag: profileForm.flag }
+    const identity = { username, flag: profileForm.flag, avatar: validAvatarId(profileForm.avatar) ? profileForm.avatar : AVATAR_TEMPLATES[0].id }
+    setGuestAvatar(identity.avatar)
+    try { localStorage.setItem('chezztro-avatar', identity.avatar) } catch {}
     if (!user) {
       setProfile((prev) => ({ ...(prev || {}), ...identity }))
       setProfileEditorOpen(false)
@@ -334,6 +418,7 @@ export default function App() {
       const next = {
         username: existing?.username || profile?.username || null,
         flag: existing?.flag || profile?.flag || null,
+        avatar: validAvatarId(existing?.avatar) ? existing.avatar : selectedAvatar,
         story: existing?.story || existing?.adventure || adventure,
         adventure: existing?.story || existing?.adventure || adventure,
         displayName: googleName || existing?.displayName || null,
@@ -407,11 +492,52 @@ export default function App() {
     }
   }
 
+  function queueClassification(before, move, ply, generation) {
+    classifyQueueRef.current = classifyQueueRef.current.then(() => new Promise((resolve) => {
+      const store = (entry) => {
+        if (entry && gameGenerationRef.current === generation) {
+          setClassifications((prev) => {
+            const next = prev.slice()
+            next[ply] = entry
+            return next
+          })
+        }
+        resolve()
+      }
+      try {
+        if (!classifyWorkerRef.current) {
+          classifyWorkerRef.current = new Worker(new URL('./chess/ai-worker.js', import.meta.url), { type: 'module' })
+        }
+        const worker = classifyWorkerRef.current
+        const id = `classify-${generation}-${ply}`
+        const onMessage = (event) => {
+          if (event.data.id !== id) return
+          worker.removeEventListener('message', onMessage)
+          if (event.data.ok) store(event.data.result)
+          else store(null)
+        }
+        worker.addEventListener('message', onMessage)
+        worker.postMessage({ id, type: 'classify', state: before, move, ply })
+        setTimeout(() => {
+          worker.removeEventListener('message', onMessage)
+          resolve()
+        }, 4000)
+      } catch {
+        try {
+          store(classifyMove(before, move, ply))
+        } catch {
+          resolve()
+        }
+      }
+    }))
+  }
+
   function commitMove(move, fromDrag = false) {
     const san = moveToSan(liveState, move)
     const next = applyMove(liveState, move)
     const nextPositions = [...positions, next]
     const nextStatus = gameStatus(next, nextPositions.map(positionKey))
+    queueClassification(liveState, move, sans.length, gameGenerationRef.current)
     setPositions(nextPositions)
     setSans([...sans, san])
     setMovesPlayed([...movesPlayed, move])
@@ -563,7 +689,8 @@ export default function App() {
     setPromotionPick(null)
     setResult(null)
     setViewIndex(null)
-    setConfirmResign(false)
+    setConfirmAction(null)
+    setClassifications([])
     setDrawOfferFrom(null)
     setNotice('')
     setPgnCopied(false)
@@ -580,7 +707,8 @@ export default function App() {
   }
 
   function beginStoryMatch(stage) {
-    const stageSetup = { mode: 'story', elo: stage.elo, humanColor: 'w', minutes: 0, increment: 0, stageId: stage.id }
+    const clock = storyTimeControl(stage)
+    const stageSetup = { mode: 'story', elo: stage.elo, humanColor: 'w', minutes: clock.minutes, increment: clock.increment, stageId: stage.id }
     setSetup(stageSetup)
     setStoryDialog(null)
     newGame(stageSetup)
@@ -597,6 +725,7 @@ export default function App() {
     setPositions(positions.slice(0, positions.length - steps))
     setSans(sans.slice(0, sans.length - steps))
     setMovesPlayed(movesPlayed.slice(0, movesPlayed.length - steps))
+    setClassifications(classifications.slice(0, classifications.length - steps))
     setResult(null)
     setEndedAt(null)
     setViewIndex(null)
@@ -667,9 +796,38 @@ export default function App() {
     }
   }
 
+  const gameRunning = sans.length > 0 && !gameOver
+
+  function guardedNewGame(nextSetup) {
+    if (gameRunning) askConfirm('newGame', () => newGame(nextSetup))
+    else newGame(nextSetup)
+  }
+
+  function guardedSetup() {
+    if (gameRunning) askConfirm('setup', () => newGame())
+    else newGame()
+  }
+
+  function guardedUndo() {
+    if (sans.length > 0) askConfirm('undo', undo)
+  }
+
+  function guardedFlip() {
+    const flip = () => setOrientation(orientation === 'w' ? 'b' : 'w')
+    if (gameRunning) askConfirm('flip', flip)
+    else flip()
+  }
+
+  function guardedHome(target = 'landing') {
+    if (gameRunning && screen === 'game') {
+      askConfirm(config.mode === 'story' ? 'storyHome' : 'home', () => setScreen(target))
+    } else {
+      setScreen(target)
+    }
+  }
+
   function resign() {
     const loser = config.mode === '2p' ? liveState.turn : config.humanColor
-    setConfirmResign(false)
     finishGame(loser === 'w' ? 'black' : 'white', 'resign')
   }
 
@@ -790,6 +948,9 @@ export default function App() {
 
   function renderPlayerPanel(color) {
     const capturedList = color === 'w' ? captured.byWhite : captured.byBlack
+    const capturedGroups = ['q', 'r', 'b', 'n', 'p']
+      .map((type) => ({ type, count: capturedList.filter((piece) => piece === type).length }))
+      .filter((group) => group.count > 0)
     const advantage = color === 'w' ? captured.diff : -captured.diff
     const active = !gameOver && liveState.turn === color
     return (
@@ -798,8 +959,8 @@ export default function App() {
           ? opponentAvatar(STORY_OPPONENTS[config.stageId - 1], 'avatar opponent-panel-avatar')
           : config.mode !== '2p' && color !== config.humanColor
           ? <img className="avatar avatar-chezzy" src="/chezzy.svg" alt="CHEZZY" />
-          : config.mode !== '2p' && color === config.humanColor && googleAvatar
-            ? <img className="avatar avatar-google" src={googleAvatar} alt={shortName(googleName)} referrerPolicy="no-referrer" />
+          : config.mode !== '2p' && color === config.humanColor
+            ? <PlayerAvatar avatarId={selectedAvatar} className="avatar avatar-template" label={playerName(color)} />
             : <div className={`avatar avatar-${color}`}>{playerName(color).charAt(0)}</div>}
         <div className="player-meta">
           <div className="player-name">
@@ -808,8 +969,11 @@ export default function App() {
             {active && <span className="turn-dot" />}
           </div>
           <div className="captured-row">
-            {capturedList.map((type, i) => (
-              <span key={i} className={`captured-piece captured-${color === 'w' ? 'b' : 'w'}`}>{GLYPHS[type]}</span>
+            {capturedGroups.map(({ type, count }) => (
+              <span key={type} className={`captured-group captured-group-${color === 'w' ? 'b' : 'w'}`}>
+                <span className={`captured-piece captured-${color === 'w' ? 'b' : 'w'}`}>{GLYPHS[type]}</span>
+                {count > 1 && <span className="captured-count">×{count}</span>}
+              </span>
             ))}
             {advantage > 0 && <span className="material-plus">+{advantage}</span>}
           </div>
@@ -826,7 +990,12 @@ export default function App() {
 
   function opponentAvatar(opponent, className = 'opponent-avatar') {
     if (opponent.id === STORY_OPPONENTS.length) {
-      return <img className={className} src="/chezzy.svg" alt="CHEZZY" />
+      return (
+        <span className={`chezzy-boss-wrap ${className}`}>
+          <img src="/chezzy.svg" alt="CHEZZY" />
+          <span className="chezzy-crown" aria-hidden="true">👑</span>
+        </span>
+      )
     }
     const look = opponent.look
     return (
@@ -982,19 +1151,26 @@ export default function App() {
       <div className={`vn-overlay scene-chapter-${opponent.chapter}`} role="dialog" aria-modal="true" aria-label={opponent.name}>
         {sceneBackdrop(opponent.chapter)}
         <div className="vn-chapter-label">
-          {STORY_CHAPTERS[opponent.chapter - 1].name[lang]} · {t.stageLabel(opponent.id)} · {t.stageElo(opponent.elo)}
+          {STORY_CHAPTERS[opponent.chapter - 1].name[lang]} · {t.stageLabel(opponent.id)} · {t.stageElo(opponent.elo)} · ⏱ {storyTimeControl(opponent).minutes}+{storyTimeControl(opponent).increment}
         </div>
         <div className="vn-characters">
-          <div className={`vn-character vn-opponent ${speaker === 'opponent' ? 'vn-speaking' : ''}`}>
+          <div className={`vn-character vn-opponent ${speaker === 'opponent' || (speaker === 'chezzy' && opponent.id === STORY_OPPONENTS.length) ? 'vn-speaking' : 'vn-dim'}`}>
             {opponentAvatar(opponent, 'vn-avatar')}
             <div className="vn-nameplate">{opponent.name}<span>{opponent.title[lang]}</span></div>
           </div>
           {opponent.id !== STORY_OPPONENTS.length && (
-            <div className={`vn-character vn-guide ${speaker === 'chezzy' ? 'vn-speaking' : ''}`}>
-              <img className="vn-avatar" src="/chezzy.svg" alt="CHEZZY" />
+            <div className={`vn-character vn-guide ${speaker === 'chezzy' ? 'vn-speaking' : 'vn-dim'}`}>
+              <img className="vn-avatar vn-avatar-guide" src="/chezzy.svg" alt="CHEZZY" />
               <div className="vn-nameplate">CHEZZY<span>{t.adventure}</span></div>
             </div>
           )}
+          <div className={`vn-character vn-player ${speaker === 'player' ? 'vn-speaking' : 'vn-dim'}`}>
+            <PlayerAvatar avatarId={selectedAvatar} className="vn-avatar" label={speakerName} />
+            <div className="vn-nameplate">
+              {profile?.username ? `${displayFlag} ${profile.username}`.trim() : t.you}
+              <span>{playerTitle(adventure, lang)}</span>
+            </div>
+          </div>
         </div>
         <div className="vn-dialog" onClick={advance}>
           <div className="vn-speaker">{speakerName}</div>
@@ -1031,18 +1207,23 @@ export default function App() {
 
   const accountChip = user ? (
     <div className="account-chip">
-      {googleAvatar && (
-        <img className="account-avatar" src={googleAvatar} alt={shortName(googleName)} referrerPolicy="no-referrer" />
-      )}
+      <PlayerAvatar avatarId={selectedAvatar} className="account-avatar" label={displayUsername || shortName(googleName)} />
       <button type="button" className="account-name account-edit" title={t.editProfile} onClick={openProfileEditor}>
         {displayUsername ? `${displayFlag} ${displayUsername}`.trim() : shortName(googleName)} ✎
       </button>
       <span className="streak-pill" title={t.streakLabel(profile?.currentStreak ?? 0)}>
         🔥 {profile?.currentStreak ?? 0}
       </span>
-      <button type="button" className="account-signout" onClick={signOut}>{t.signOut}</button>
+      <button type="button" className="account-signout" onClick={() => askConfirm('signOut', signOut)}>{t.signOut}</button>
     </div>
   ) : null
+
+  const guestAvatarButton = (
+    <button type="button" className="btn btn-small guest-avatar-btn" title={t.editProfile} onClick={openProfileEditor}>
+      <PlayerAvatar avatarId={selectedAvatar} className="guest-avatar-img" label={t.avatarLabel} />
+      {t.avatarLabel}
+    </button>
+  )
 
   const fullscreenButton = (
     <button
@@ -1058,6 +1239,20 @@ export default function App() {
 
   const screenNoticeBar = screenNotice ? (
     <div className="auth-notice" role="status">{t.fullscreenFailed}</div>
+  ) : null
+
+  const confirmModal = confirmAction ? (
+    <div className="confirm-overlay" role="dialog" aria-modal="true" aria-label={t.confirmTitle[confirmAction]} onClick={closeConfirm}>
+      <div className="confirm-box" onClick={(event) => event.stopPropagation()}>
+        <img className="confirm-chezzy" src="/chezzy.svg" alt="CHEZZY" />
+        <h2>{t.confirmTitle[confirmAction]}</h2>
+        <p>{t.confirmText[confirmAction]}</p>
+        <div className="gameover-actions">
+          <button type="button" className="btn btn-danger" onClick={runConfirmed}>{t.confirmYes}</button>
+          <button type="button" className="btn btn-primary" autoFocus onClick={closeConfirm}>{t.cancel}</button>
+        </div>
+      </div>
+    </div>
   ) : null
 
   const profileModal = profileEditorOpen ? (
@@ -1081,6 +1276,24 @@ export default function App() {
           />
           <span className="field-hint">{t.usernameHint}</span>
         </label>
+        <div className="field">
+          {t.avatarLabel}
+          <div className="avatar-grid">
+            {AVATAR_TEMPLATES.map((template) => (
+              <button
+                key={template.id}
+                type="button"
+                title={template.name[lang]}
+                aria-label={template.name[lang]}
+                className={`avatar-btn ${profileForm.avatar === template.id ? 'avatar-active' : ''}`}
+                onClick={() => setProfileForm({ ...profileForm, avatar: template.id })}
+              >
+                <PlayerAvatar avatarId={template.id} className="avatar-btn-img" label={template.name[lang]} />
+                <span className="avatar-btn-name">{template.name[lang]}</span>
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="field">
           {t.flagLabel}
           <div className="flag-grid">
@@ -1125,7 +1338,7 @@ export default function App() {
   if (screen === 'landing') {
     return (
       <div className="page landing" ref={rootRef}>
-        <div className="landing-tools">{fullscreenButton}{langToggle}</div>
+        <div className="landing-tools">{!user && guestAvatarButton}{fullscreenButton}{langToggle}</div>
         <div className="landing-hero">
           <div className="landing-copy">
             <h1>CHEZ<span>ZTRO</span></h1>
@@ -1198,6 +1411,7 @@ export default function App() {
         </div>
         <footer className="footer">{t.footer}</footer>
         {profileModal}
+        {confirmModal}
         {storyDialogOverlay}
       </div>
     )
@@ -1212,9 +1426,12 @@ export default function App() {
               ⌂ {t.home}
             </button>
             {user ? accountChip : (
-              <button type="button" className="btn btn-small signin-btn" onClick={signInWithGoogle}>
-                {t.signInGoogle}
-              </button>
+              <>
+                {guestAvatarButton}
+                <button type="button" className="btn btn-small signin-btn" onClick={signInWithGoogle}>
+                  {t.signInGoogle}
+                </button>
+              </>
             )}
             {fullscreenButton}
             {langToggle}
@@ -1226,11 +1443,12 @@ export default function App() {
           {screenNoticeBar}
         </header>
         <div className="story-guide">
-          <img src="/chezzy.svg" alt="CHEZZY" />
+          <PlayerAvatar avatarId={selectedAvatar} className="story-guide-player" label={profile?.username || t.you} />
           <div>
-            <strong>{t.yourTitle}: {playerTitle(adventure, lang)}</strong>
+            <strong>{profile?.username ? `${displayFlag} ${profile.username}`.trim() : t.you} · {t.yourTitle}: {playerTitle(adventure, lang)}</strong>
             <span>{t.chezzyGuide}</span>
           </div>
+          <img src="/chezzy.svg" alt="CHEZZY" />
         </div>
         <div className="adventure-map">
           {STORY_CHAPTERS.map((chapter) => (
@@ -1252,12 +1470,17 @@ export default function App() {
                         </div>
                         <div className="stage-copy">
                           <div className="stage-kicker">
-                            {t.stageLabel(stage.id)}{boss ? ` · 👑 ${t.bossStage}` : ''} · {locked ? '??? Elo' : t.stageElo(stage.elo)}
+                            {t.stageLabel(stage.id)}{boss ? ` · 👑 ${t.bossStage}` : ''} · {locked ? '??? Elo' : t.stageElo(stage.elo)} · ⏱ {storyTimeControl(stage).minutes}+{storyTimeControl(stage).increment}
                           </div>
                           <h2>{locked ? t.lockedOpponent : stage.name}</h2>
                           <div className="stage-title">{locked ? t.lockedHint : stage.title[lang]}</div>
                           <p>{locked ? t.lockedHint : stage.story[lang]}</p>
-                          {current && <div className="you-are-here">📍 {t.youAreHere} · {playerTitle(adventure, lang)}</div>}
+                          {current && (
+                            <div className="you-are-here">
+                              <PlayerAvatar avatarId={selectedAvatar} className="you-are-here-avatar" label={profile?.username || t.you} />
+                              📍 {t.youAreHere} · {playerTitle(adventure, lang)}
+                            </div>
+                          )}
                           <div className="stage-stars" aria-label={`${stars}/3`}>
                             {[1, 2, 3].map((n) => (
                               <span key={n} className={n <= stars ? 'star-on' : 'star-off'}>★</span>
@@ -1282,6 +1505,7 @@ export default function App() {
         </div>
         <footer className="footer">{t.footer}</footer>
         {profileModal}
+        {confirmModal}
         {storyDialogOverlay}
       </div>
     )
@@ -1291,18 +1515,21 @@ export default function App() {
     <div className="page game-page" ref={rootRef}>
       <header className="masthead game-masthead">
         <div className="header-tools">
-          <button type="button" className="btn btn-small home-btn" onClick={() => setScreen('landing')}>
+          <button type="button" className="btn btn-small home-btn" onClick={() => guardedHome('landing')}>
             ⌂ {t.home}
           </button>
           {user ? accountChip : (
-            <button type="button" className="btn btn-small signin-btn" onClick={signInWithGoogle}>
-              {t.signInGoogle}
-            </button>
+            <>
+              {guestAvatarButton}
+              <button type="button" className="btn btn-small signin-btn" onClick={signInWithGoogle}>
+                {t.signInGoogle}
+              </button>
+            </>
           )}
           {fullscreenButton}
           {langToggle}
         </div>
-        <h1 className="title-home" onClick={() => setScreen('landing')}>CHEZ<span>ZTRO</span></h1>
+        <h1 className="title-home" onClick={() => guardedHome('landing')}>CHEZ<span>ZTRO</span></h1>
         {config.mode === 'story' && config.stageId && (
           <div className="stage-banner">
             {t.stageLabel(config.stageId)} · {STORY_OPPONENTS[config.stageId - 1].name} · {t.stageElo(config.elo)}
@@ -1352,6 +1579,15 @@ export default function App() {
                       {isTarget && targetMove.captured && <span className="hint-ring" />}
                       {piece && !hidePiece && (
                         <span className={`piece piece-${pieceColor(piece)}`}>{GLYPHS[piece.toLowerCase()]}</span>
+                      )}
+                      {lastMove && lastMove.to === index && lastClass && (
+                        <span
+                          className={`move-badge badge-${lastClass.kind}`}
+                          title={t.moveClass[lastClass.kind]}
+                          aria-label={t.moveClass[lastClass.kind]}
+                        >
+                          {lastClass.badge}
+                        </span>
                       )}
                     </div>
                   )
@@ -1404,6 +1640,24 @@ export default function App() {
                       <p className="gameover-meta">
                         {t.movesCount(sans.length, Math.floor(durationSeconds / 60), durationSeconds % 60)}
                       </p>
+                      <div className="class-summary">
+                        {['w', 'b'].map((color) => (
+                          <div key={color} className="class-summary-col">
+                            <strong>{playerName(color)}</strong>
+                            <span className="accuracy-line">
+                              {t.accuracy}: {classSummary[color].accuracy === null ? '…' : `${classSummary[color].accuracy}%`}
+                            </span>
+                            {MOVE_CLASSES.filter((kind) => classSummary[color].counts[kind] > 0).map((kind) => (
+                              <span key={kind} className={`class-count class-${kind}`}>
+                                {classSummary[color].counts[kind]} {t.moveClass[kind]}
+                              </span>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                      {classifications.filter(Boolean).length < sans.length && (
+                        <p className="gameover-meta">{t.analyzingMoves}</p>
+                      )}
                       {config.mode === 'story' && (
                         <p className="adventure-dialog">
                           {result.winner === 'draw'
@@ -1429,7 +1683,7 @@ export default function App() {
                           {config.mode === 'story' ? t.retryStage : t.playAgain}
                         </button>
                         {config.mode === 'story' && (
-                          <button type="button" className="btn" onClick={() => setScreen('adventure')}>{t.backToMap}</button>
+                          <button type="button" className="btn" onClick={() => guardedHome('adventure')}>{t.backToMap}</button>
                         )}
                         <button type="button" className="btn" onClick={copyPgn}>{pgnCopied ? t.pgnCopied : t.copyPgn}</button>
                         <button type="button" className="btn" onClick={() => setViewIndex(0)}>{t.review}</button>
@@ -1471,35 +1725,34 @@ export default function App() {
               </div>
             )}
             <div className="action-row">
-              <button type="button" className="btn btn-primary" onClick={() => newGame()}>{t.newGame}</button>
-              <button type="button" className="btn" onClick={undo} disabled={sans.length === 0}>{t.undo}</button>
-              <button type="button" className="btn" onClick={() => setOrientation(orientation === 'w' ? 'b' : 'w')}>{t.flipBoard}</button>
+              <button type="button" className="btn btn-primary" onClick={() => guardedNewGame()}>{t.newGame}</button>
+              <button type="button" className="btn" onClick={guardedUndo} disabled={sans.length === 0}>{t.undo}</button>
+              <button type="button" className="btn" onClick={guardedFlip}>{t.flipBoard}</button>
             </div>
             <div className="action-row">
-              <button type="button" className="btn" onClick={offerDraw} disabled={gameOver}>{t.offerDraw}</button>
-              {!confirmResign ? (
-                <button type="button" className="btn btn-danger" onClick={() => setConfirmResign(true)} disabled={gameOver}>{t.resign}</button>
-              ) : (
-                <>
-                  <button type="button" className="btn btn-danger" onClick={resign}>{t.resignConfirm}</button>
-                  <button type="button" className="btn" onClick={() => setConfirmResign(false)}>{t.cancel}</button>
-                </>
-              )}
+              <button type="button" className="btn" onClick={() => askConfirm('draw', offerDraw)} disabled={gameOver}>{t.offerDraw}</button>
+<button type="button" className="btn btn-danger" onClick={() => askConfirm('resign', resign)} disabled={gameOver}>{t.resign}</button>
             </div>
           </div>
 
           <div className="card">
             <h3>{t.setupTitle}</h3>
+            {config.mode === 'story' && config.stageId && (
+              <div className="story-clock-locked">
+                🔒 {t.storyClockLocked} · ⏱ {t.timeControl(config.minutes, config.increment)}
+                <span>{t.storyClockNote(config.minutes, config.increment)}</span>
+              </div>
+            )}
             <label className="field">
               {t.mode}
-              <select value={setup.mode} onChange={(e) => setSetup({ ...setup, mode: e.target.value, stageId: null })}>
+              <select value={setup.mode} disabled={config.mode === 'story' && Boolean(config.stageId)} onChange={(e) => setSetup({ ...setup, mode: e.target.value, stageId: null })}>
                 <option value="ai">{t.vsChezzy}</option>
                 <option value="story">🗺 {t.adventure}</option>
                 <option value="2p">{t.twoPlayers}</option>
               </select>
             </label>
             {setup.mode === 'story' && (
-              <button type="button" className="btn btn-primary btn-wide" onClick={() => setScreen('adventure')}>
+              <button type="button" className="btn btn-primary btn-wide" onClick={() => guardedHome('adventure')}>
                 🗺 {t.backToMap} · {t.starsTotal(totalStoryStars(adventure), STORY_OPPONENTS.length * 3)}
               </button>
             )}
@@ -1507,7 +1760,7 @@ export default function App() {
               <>
                 <label className="field">
                   {t.chezzyLevel}
-                  <select value={setup.elo} onChange={(e) => setSetup({ ...setup, elo: Number(e.target.value) })}>
+                  <select value={setup.elo} disabled={config.mode === 'story' && Boolean(config.stageId)} onChange={(e) => setSetup({ ...setup, elo: Number(e.target.value) })}>
                     {ELO_CHOICES.map((elo) => (
                       <option key={elo} value={elo}>{elo} Elo · {t.eloName[elo]}</option>
                     ))}
@@ -1515,7 +1768,7 @@ export default function App() {
                 </label>
                 <label className="field">
                   {t.playAs}
-                  <select value={setup.humanColor} onChange={(e) => setSetup({ ...setup, humanColor: e.target.value })}>
+                  <select value={setup.humanColor} disabled={config.mode === 'story' && Boolean(config.stageId)} onChange={(e) => setSetup({ ...setup, humanColor: e.target.value })}>
                     <option value="w">{t.playWhite}</option>
                     <option value="b">{t.playBlack}</option>
                   </select>
@@ -1525,6 +1778,7 @@ export default function App() {
             <label className="field">
               {t.clock}
               <select
+                disabled={config.mode === 'story' && Boolean(config.stageId)}
                 value={`${setup.minutes}+${setup.increment}`}
                 onChange={(e) => {
                   const [minutes, increment] = e.target.value.split('+').map(Number)
@@ -1539,9 +1793,11 @@ export default function App() {
                 <option value="5+2">{t.minutesPlus(5)}</option>
                 <option value="10+0">{t.minutes(10)}</option>
                 <option value="10+2">{t.minutesPlus(10)}</option>
+                <option value="15+10">{t.timeControl(15, 10)}</option>
+                <option value="20+10">{t.timeControl(20, 10)}</option>
               </select>
             </label>
-            <button type="button" className="btn btn-primary btn-wide" onClick={() => newGame()}>{t.startWithSetup}</button>
+            <button type="button" className="btn btn-primary btn-wide" disabled={config.mode === 'story' && Boolean(config.stageId)} onClick={guardedSetup}>{t.startWithSetup}</button>
           </div>
 
           <div className="card">
@@ -1562,6 +1818,11 @@ export default function App() {
                         onClick={() => setViewIndex(moveIndex + 1)}
                       >
                         {sans[moveIndex]}
+                        {classifications[moveIndex] && (
+                          <span className={`history-class class-${classifications[moveIndex].kind}`}>
+                            {classifications[moveIndex].badge} {t.moveClass[classifications[moveIndex].kind]}
+                          </span>
+                        )}
                       </button>
                     )
                   })}
@@ -1644,6 +1905,7 @@ export default function App() {
         {t.footer}
       </footer>
       {profileModal}
+      {confirmModal}
       {storyDialogOverlay}
     </div>
   )

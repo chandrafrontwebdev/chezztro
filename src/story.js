@@ -214,3 +214,11 @@ export function applyStoryWin(progress, stageId, starsEarned) {
 export function totalStoryStars(progress) {
   return Object.values(normalizeStory(progress).stars).reduce((sum, value) => sum + value, 0)
 }
+
+
+export function storyTimeControl(stage) {
+  if (!stage) return { minutes: 10, increment: 2 }
+  if (stage.chapter <= 2) return { minutes: 10, increment: 2 }
+  if (stage.chapter <= 4) return { minutes: 15, increment: 10 }
+  return { minutes: 20, increment: 10 }
+}
