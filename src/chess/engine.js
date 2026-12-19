@@ -681,6 +681,69 @@ export function findMoveForElo(state, elo = 1200, random = Math.random) {
   }
 }
 
+export function analyzePosition(state, maxDepth = 3, timeMs = 320) {
+  const startedAt = Date.now()
+  const legal = legalMoves(state)
+  if (legal.length === 0) return { scored: [], depthReached: 0, elapsedMs: 0 }
+  const context = {
+    deadline: startedAt + timeMs,
+    nodes: 0,
+    killers: [],
+    history: {},
+    timeoutError: new Error('search-timeout'),
+  }
+  let scored = null
+  let depthReached = 0
+  for (let depth = 1; depth <= maxDepth; depth++) {
+    if (depth > 1 && Date.now() - startedAt > timeMs * 0.5) break
+    try {
+      const order = scored ? scored.map(({ move }) => move.from * 64 + move.to) : []
+      scored = searchRoot(state, depth, context, order)
+      depthReached = depth
+      if (scored[0].score > MATE_SCORE - 1000) break
+    } catch (error) {
+      if (error !== context.timeoutError) throw error
+      break
+    }
+  }
+  if (!scored) {
+    scored = orderedMoves(state).map((move) => ({ move, score: relativeEvaluate(applyMove(state, move)) * -1 }))
+    scored.sort((a, b) => b.score - a.score)
+  }
+  if (depthReached > 1 && scored.length > 1) {
+    context.deadline = Math.max(context.deadline, startedAt + timeMs + 120)
+    const candidates = scored.filter(({ score }) => scored[0].score - score <= 600).slice(0, 10)
+    for (const candidate of candidates) {
+      try {
+        candidate.score = -negamax(
+          applyMove(state, candidate.move), depthReached - 1, -Infinity, Infinity, 1, context,
+        )
+      } catch (error) {
+        if (error !== context.timeoutError) throw error
+        break
+      }
+    }
+    scored.sort((a, b) => b.score - a.score)
+  }
+  return { scored, depthReached, elapsedMs: Date.now() - startedAt, nodes: context.nodes }
+}
+
+export function scoreMove(state, move, depth = 2, timeMs = 250) {
+  const context = {
+    deadline: Date.now() + timeMs,
+    nodes: 0,
+    killers: [],
+    history: {},
+    timeoutError: new Error('search-timeout'),
+  }
+  try {
+    return -negamax(applyMove(state, move), depth, -Infinity, Infinity, 1, context)
+  } catch (error) {
+    if (error !== context.timeoutError) throw error
+    return -relativeEvaluate(applyMove(state, move))
+  }
+}
+
 export function findBestMove(state, difficulty = 'sedang') {
   const eloByDifficulty = { mudah: 400, sedang: 1200, sulit: 2000 }
   const elo = typeof difficulty === 'number' ? difficulty : eloByDifficulty[difficulty] || 1200
