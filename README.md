@@ -41,13 +41,20 @@ or against a friend on the same screen.
   before and after every match (typewriter text, skip button, Indonesian
   and English), original caricature avatars, 1-3 stars per opponent
   (win / queen survives / checkmate), and a player title that climbs from
-  Beginner to Grandmaster. Progress saves to Firestore when signed in and
-  to `localStorage` as a guest. The Grandmaster names are playful
+  Beginner to Grandmaster. The story clock is locked by chapter and
+  cannot be changed mid-match: chapters 1-2 play 10+2, chapters 3-4
+  play 15+10, and the final plays 20+10; the time control is shown on
+  the story map and dialogue screen before each match. Progress saves
+  to Firestore when signed in and to `localStorage` as a guest. The Grandmaster names are playful
   parodies with deliberately different looks, not the real people.
-- **Username + flag** — after Google sign-in you pick your own username
-  (3-16 letters, numbers or underscore) and a country flag from a grid of
-  32 countries. They show on the player panel, account chip and PGN
-  instead of your Google name, and can be changed any time from the chip.
+- **Character + username + flag** — pick one of 10 original retro avatar
+  templates (5 male, 5 female, varied skin tones, hair and accessories),
+  your own username (3-16 letters, numbers or underscore) and a country
+  flag from a grid of 32 countries. Guests can pick a character too
+  (saved in `localStorage`); signed-in players save it to Firestore
+  `profiles/{uid}.avatar`. Your character shows on the player panel,
+  account chip, story map marker and your side of the visual-novel
+  dialogue, instead of your Google photo, and can be changed any time.
   Usernames are format-validated but not checked for global uniqueness.
 - **Fullscreen** — a ⛶ button on the landing, story map and game screens
   expands the board to fill the screen; the desktop layout also uses a
@@ -59,8 +66,9 @@ or against a friend on the same screen.
   last-move highlight, red king when in check, sliding move animation.
 - **Chess clock** — no clock, 1, 3, 5 or 10 minutes, optional +2s increment.
   Flagging loses, unless the opponent has no mating material (draw).
-- **Evaluation bar** next to the board, captured pieces with material
-  difference, player panels with names and ratings.
+- **Evaluation bar** next to the board, captured pieces grouped by type
+  with counts (for example ♟×3) plus the material difference, and player
+  panels with names and ratings.
 - **Move history in algebraic notation** — click any move to review that
   position, step with the navigation buttons, jump back to live.
 - **Move classification** — every move is graded in a separate worker
@@ -153,7 +161,7 @@ will refuse to open there.
 When you finish a game against CHEZZY while signed in, your streak updates:
 same day keeps the streak, playing again the next day (Asia/Jakarta) adds
 one, and skipping a day resets it to 1. Wins, draws and losses are counted
-alongside in `profiles/{uid}` (`username`, `flag`, `story` progress,
+alongside in `profiles/{uid}` (`username`, `flag`, `avatar`, `story` progress,
 `displayName`, `photoURL`, `currentStreak`, `longestStreak`,
 `lastPlayedDate`, `wins`, `draws`, `losses`, `updatedAt`).
 
@@ -176,7 +184,8 @@ src/
   i18n.js          Indonesian / English UI text
   story.js         Story Mode opponents, chapters, titles, progress logic
   story-dialogue.js  visual-novel dialogue for all 16 opponents (ID/EN)
-  profile.js       country flags and username validation
+  profile.js       country flags, username validation, avatar templates
+  avatar.jsx       parametric SVG player-character templates
   styles.css       retro playful theme, chapter scenes, fullscreen layout
   sound.js         WebAudio blips
   firebase.js      Firebase app, Auth and Firestore setup
@@ -184,5 +193,5 @@ src/
     engine.js      rules, move generation, SAN, evaluation, Elo AI search
     ai-worker.js   Web Worker running the AI search off the main thread
 tests/
-  engine.test.mjs  30 rule, AI, story and profile tests, plain Node
+  engine.test.mjs  37 rule, AI, story and profile tests, plain Node
 ```
