@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  initialState, legalMoves, applyMove, gameStatus, moveToSan, findBestMove,
+  initialState, legalMoves, applyMove, gameStatus, moveToSan, findMoveForElo,
   pieceColor, findKing, isInCheck, evaluate, positionKey, timeoutResult, FILES,
 } from './chess/engine.js'
+import {
+  STORY_CHAPTERS, STORY_OPPONENTS, emptyStory, normalizeStory, mergeStory,
+  applyStoryWin, totalStoryStars, playerTitle,
+} from './story.js'
+import { STORY_DIALOGUE } from './story-dialogue.js'
+import { COUNTRIES, flagEmoji, validUsername } from './profile.js'
 import { playSound, setMuted } from './sound.js'
 import { TEXT, startingLang } from './i18n.js'
 import { onAuthStateChanged, signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth'
@@ -12,7 +18,7 @@ import { auth, googleProvider, db } from './firebase.js'
 const GLYPHS = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' }
 const POINT_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 }
 const START_COUNT = { p: 8, n: 2, b: 2, r: 2, q: 1 }
-const LEVEL_RATING = { mudah: 600, sedang: 1100, sulit: 1600 }
+const ELO_CHOICES = [400, 800, 1200, 1600, 2000]
 
 function loadJson(key, fallback) {
   try {
@@ -71,7 +77,7 @@ function capturedInfo(board) {
 export default function App() {
   const [lang, setLang] = useState(startingLang)
   const t = TEXT[lang]
-  const [setup, setSetup] = useState({ mode: 'ai', difficulty: 'sedang', humanColor: 'w', minutes: 0, increment: 0 })
+  const [setup, setSetup] = useState({ mode: 'ai', elo: 1200, humanColor: 'w', minutes: 0, increment: 0, stageId: null })
   const [config, setConfig] = useState(setup)
   const [positions, setPositions] = useState([initialState()])
   const [sans, setSans] = useState([])
@@ -91,14 +97,33 @@ export default function App() {
   const [startedAt, setStartedAt] = useState(Date.now())
   const [endedAt, setEndedAt] = useState(null)
   const [settings, setSettings] = useState(() => loadJson('chezztro-settings', {
-    coords: true, hints: true, sound: true, boardTheme: 'krem-pink',
+    coords: true, hints: true, sound: true, boardTheme: 'krem-pink', typewriter: true,
   }))
-  const [stats, setStats] = useState(() => loadJson('chezztro-stats', {
-    mudah: { w: 0, l: 0, d: 0 }, sedang: { w: 0, l: 0, d: 0 }, sulit: { w: 0, l: 0, d: 0 },
-  }))
-  const [screen, setScreen] = useState(() => (
-    new URLSearchParams(window.location.search).get('play') === 'guest' ? 'game' : 'landing'
+  const [stats, setStats] = useState(() => {
+    const saved = loadJson('chezztro-stats', {})
+    const migrated = {}
+    for (const elo of ELO_CHOICES) migrated[elo] = saved[elo] || { w: 0, l: 0, d: 0 }
+    if (saved.mudah) migrated[400] = saved.mudah
+    if (saved.sedang) migrated[1200] = saved.sedang
+    if (saved.sulit) migrated[2000] = saved.sulit
+    return migrated
+  })
+  const [adventure, setAdventure] = useState(() => normalizeStory(
+    loadJson('chezztro-story', loadJson('chezztro-adventure', emptyStory())),
   ))
+  const [storyDialog, setStoryDialog] = useState(null)
+  const [dialogChars, setDialogChars] = useState(0)
+  const [profileEditorOpen, setProfileEditorOpen] = useState(false)
+  const [profileForm, setProfileForm] = useState({ username: '', flag: 'ID' })
+  const [profileError, setProfileError] = useState('')
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [screenNotice, setScreenNotice] = useState('')
+  const [screen, setScreen] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('demo') === 'adventure' || params.get('demo') === 'story' || params.get('demo') === 'story-dialog') return 'adventure'
+    if (params.get('play') === 'guest') return 'game'
+    return 'landing'
+  })
   const [user, setUser] = useState(null)
   const [profile, setProfile] = useState(null)
   const [authNotice, setAuthNotice] = useState('')
@@ -107,6 +132,11 @@ export default function App() {
   const historyRef = useRef(null)
   const statsCountedRef = useRef(false)
   const dragMovedRef = useRef(false)
+  const rootRef = useRef(null)
+  const aiWorkerRef = useRef(null)
+  const aiRequestRef = useRef(0)
+  const gameGenerationRef = useRef(0)
+  const profilePromptedRef = useRef(null)
 
   const liveState = positions[positions.length - 1]
   const shownIndex = viewIndex === null ? positions.length - 1 : viewIndex
@@ -117,7 +147,7 @@ export default function App() {
     [liveState, positions],
   )
   const gameOver = Boolean(result)
-  const aiTurn = config.mode === 'ai' && liveState.turn !== config.humanColor && !gameOver
+  const aiTurn = (config.mode === 'ai' || config.mode === 'story') && liveState.turn !== config.humanColor && !gameOver
   const humanTurn = !gameOver && !reviewing && (config.mode === '2p' || liveState.turn === config.humanColor)
   const legalNow = useMemo(() => (gameOver ? [] : legalMoves(liveState)), [liveState, gameOver])
   const targetsFromSelected = selected === null ? [] : legalNow.filter((move) => move.from === selected)
@@ -140,6 +170,37 @@ export default function App() {
   const googleName = user?.displayName || ''
   const googleAvatar = user?.photoURL || ''
 
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('demo') === 'story-dialog') {
+      setStoryDialog({ opponent: STORY_OPPONENTS[0], phase: 'intro', lineIndex: 0 })
+    }
+    if (new URLSearchParams(window.location.search).get('demo') === 'profile') {
+      setProfileForm({ username: 'PemainRetro', flag: 'ID' })
+      setProfileEditorOpen(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    const onFullscreenChange = () => setIsFullscreen(Boolean(document.fullscreenElement))
+    document.addEventListener('fullscreenchange', onFullscreenChange)
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange)
+  }, [])
+
+  async function toggleFullscreen() {
+    setScreenNotice('')
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else if (rootRef.current?.requestFullscreen) {
+        await rootRef.current.requestFullscreen()
+      } else {
+        setScreenNotice('fullscreen-failed')
+      }
+    } catch {
+      setScreenNotice('fullscreen-failed')
+    }
+  }
+
   useEffect(() => onAuthStateChanged(auth, (nextUser) => {
     setUser(nextUser)
   }), [])
@@ -154,10 +215,26 @@ export default function App() {
       .then(async (snapshot) => {
         if (!alive) return
         if (snapshot.exists()) {
-          setProfile(snapshot.data())
+          const data = snapshot.data()
+          setProfile(data)
+          const merged = mergeStory(loadJson('chezztro-story', loadJson('chezztro-adventure', emptyStory())), data.story || data.adventure)
+          setAdventure(merged)
+          localStorage.setItem('chezztro-story', JSON.stringify(merged))
+          if (JSON.stringify(merged) !== JSON.stringify(normalizeStory(data.story || data.adventure))) {
+            setDoc(doc(db, 'profiles', user.uid), { story: merged, adventure: merged, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {})
+          }
+          if (!data.username && profilePromptedRef.current !== user.uid) {
+            profilePromptedRef.current = user.uid
+            setProfileForm({ username: '', flag: data.flag || 'ID' })
+            setProfileError('')
+            setProfileEditorOpen(true)
+          }
           return
         }
         const fresh = {
+          username: null,
+          flag: null,
+          story: normalizeStory(loadJson('chezztro-story', loadJson('chezztro-adventure', emptyStory()))),
           displayName: googleName || null,
           photoURL: googleAvatar || null,
           currentStreak: 0,
@@ -169,7 +246,16 @@ export default function App() {
           updatedAt: serverTimestamp(),
         }
         await setDoc(doc(db, 'profiles', user.uid), fresh)
-        if (alive) setProfile({ ...fresh, updatedAt: null })
+        if (alive) {
+          setProfile({ ...fresh, updatedAt: null })
+          setAdventure(fresh.story)
+          if (profilePromptedRef.current !== user.uid) {
+            profilePromptedRef.current = user.uid
+            setProfileForm({ username: '', flag: 'ID' })
+            setProfileError('')
+            setProfileEditorOpen(true)
+          }
+        }
       })
       .catch(() => {
         if (alive) setAuthNotice('streak-failed')
@@ -198,6 +284,37 @@ export default function App() {
     }
     setUser(null)
     setProfile(null)
+    profilePromptedRef.current = null
+    setProfileEditorOpen(false)
+  }
+
+  function openProfileEditor() {
+    setProfileForm({ username: profile?.username || '', flag: profile?.flag || 'ID' })
+    setProfileError('')
+    setProfileEditorOpen(true)
+  }
+
+  async function saveProfileIdentity() {
+    const username = profileForm.username.trim()
+    if (!validUsername(username)) {
+      setProfileError(t.usernameInvalid)
+      return
+    }
+    const identity = { username, flag: profileForm.flag }
+    if (!user) {
+      setProfile((prev) => ({ ...(prev || {}), ...identity }))
+      setProfileEditorOpen(false)
+      setAuthNotice('profile-saved')
+      return
+    }
+    try {
+      await setDoc(doc(db, 'profiles', user.uid), { ...identity, updatedAt: serverTimestamp() }, { merge: true })
+      setProfile((prev) => ({ ...(prev || {}), ...identity }))
+      setProfileEditorOpen(false)
+      setAuthNotice('profile-saved')
+    } catch {
+      setProfileError(t.profileSaveFailed)
+    }
   }
 
   async function recordOnlineResult(outcome) {
@@ -215,6 +332,10 @@ export default function App() {
           ? (existing?.currentStreak ?? 0) + 1
           : 1
       const next = {
+        username: existing?.username || profile?.username || null,
+        flag: existing?.flag || profile?.flag || null,
+        story: existing?.story || existing?.adventure || adventure,
+        adventure: existing?.story || existing?.adventure || adventure,
         displayName: googleName || existing?.displayName || null,
         photoURL: googleAvatar || existing?.photoURL || null,
         currentStreak,
@@ -244,15 +365,39 @@ export default function App() {
     setSelected(null)
     setDrag(null)
     setDrawOfferFrom(null)
-    if (config.mode === 'ai' && !statsCountedRef.current) {
+    if ((config.mode === 'ai' || config.mode === 'story') && !statsCountedRef.current) {
       statsCountedRef.current = true
       const humanWon = (finalResult === 'white') === (config.humanColor === 'w') && finalResult !== 'draw'
       const key = finalResult === 'draw' ? 'd' : humanWon ? 'w' : 'l'
+      const statsKey = ELO_CHOICES.reduce(
+        (closest, elo) => (Math.abs(elo - config.elo) < Math.abs(closest - config.elo) ? elo : closest),
+        ELO_CHOICES[0],
+      )
       setStats((prev) => {
-        const next = { ...prev, [config.difficulty]: { ...prev[config.difficulty], [key]: prev[config.difficulty][key] + 1 } }
+        const current = prev[statsKey] || { w: 0, l: 0, d: 0 }
+        const next = { ...prev, [statsKey]: { ...current, [key]: current[key] + 1 } }
         localStorage.setItem('chezztro-stats', JSON.stringify(next))
         return next
       })
+      if (config.mode === 'story' && config.stageId && humanWon) {
+        const queenAlive = liveState.board.some(
+          (piece) => piece && pieceColor(piece) === config.humanColor && piece.toLowerCase() === 'q',
+        )
+        const starsEarned = reason === 'checkmate' ? 3 : queenAlive ? 2 : 1
+        setAdventure((prev) => {
+          const next = applyStoryWin(prev, config.stageId, starsEarned)
+          localStorage.setItem('chezztro-story', JSON.stringify(next))
+          if (user) {
+            setDoc(
+              doc(db, 'profiles', user.uid),
+              { story: next, adventure: next, updatedAt: serverTimestamp() },
+              { merge: true },
+            ).catch(() => setAuthNotice('streak-failed'))
+            setProfile((old) => (old ? { ...old, story: next, adventure: next } : old))
+          }
+          return next
+        })
+      }
       recordOnlineResult(finalResult === 'draw' ? 'draw' : humanWon ? 'win' : 'loss')
       if (finalResult === 'draw') playSound.check()
       else if (humanWon) playSound.win()
@@ -296,13 +441,96 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!aiTurn || reviewing) return undefined
-    const timer = setTimeout(() => {
-      const move = findBestMove(liveState, config.difficulty)
-      if (move) commitMove(move)
-    }, 450)
-    return () => clearTimeout(timer)
+    if (!aiTurn || reviewing || screen !== 'game') return undefined
+    const requestId = aiRequestRef.current + 1
+    aiRequestRef.current = requestId
+    const generation = gameGenerationRef.current
+    const stateSnapshot = liveState
+    const elo = config.elo
+    let cancelled = false
+    const startedAt = Date.now()
+    const deliver = (move) => {
+      if (cancelled || !move) return
+      if (aiRequestRef.current !== requestId || gameGenerationRef.current !== generation) return
+      const wait = Math.max(0, 70 - (Date.now() - startedAt))
+      setTimeout(() => {
+        if (!cancelled && aiRequestRef.current === requestId && gameGenerationRef.current === generation) {
+          commitMove(move)
+        }
+      }, wait)
+    }
+    const fallback = () => {
+      try {
+        const result = findMoveForElo(stateSnapshot, Math.min(elo, 800))
+        deliver(result?.move)
+      } catch {}
+    }
+    try {
+      if (!aiWorkerRef.current) {
+        aiWorkerRef.current = new Worker(new URL('./chess/ai-worker.js', import.meta.url), { type: 'module' })
+      }
+      const worker = aiWorkerRef.current
+      const onMessage = (event) => {
+        if (event.data.id !== requestId) return
+        worker.removeEventListener('message', onMessage)
+        if (event.data.ok) deliver(event.data.result?.move)
+        else fallback()
+      }
+      const onError = () => {
+        worker.removeEventListener('message', onMessage)
+        aiWorkerRef.current = null
+        fallback()
+      }
+      worker.addEventListener('message', onMessage)
+      worker.addEventListener('error', onError, { once: true })
+      worker.postMessage({ id: requestId, state: stateSnapshot, elo })
+      return () => {
+        cancelled = true
+        worker.removeEventListener('message', onMessage)
+        worker.removeEventListener('error', onError)
+      }
+    } catch {
+      fallback()
+      return () => { cancelled = true }
+    }
   })
+
+  useEffect(() => {
+    if (!result || config.mode !== 'story' || !config.stageId || screen !== 'game') return
+    const opponent = STORY_OPPONENTS[config.stageId - 1]
+    const humanWon = result.winner !== 'draw' && (result.winner === 'white') === (config.humanColor === 'w')
+    const phase = result.winner === 'draw' ? 'draw' : humanWon ? 'win' : 'lose'
+    const timer = setTimeout(() => {
+      setStoryDialog({ opponent, phase, lineIndex: 0 })
+      setDialogChars(0)
+    }, 650)
+    return () => clearTimeout(timer)
+  }, [result, config.mode, config.stageId, screen])
+
+  useEffect(() => {
+    if (!storyDialog) return undefined
+    const lines = STORY_DIALOGUE[storyDialog.opponent.id][storyDialog.phase]
+    const line = lines[Math.min(storyDialog.lineIndex, lines.length - 1)]
+    const fullText = (lang === 'en' ? line[2] : line[1]).replaceAll('{player}', profile?.username || t.you)
+    let seen = []
+    try { seen = JSON.parse(localStorage.getItem('chezztro-seen-dialogs') || '[]') } catch {}
+    const seenKey = `${storyDialog.opponent.id}-${storyDialog.phase}`
+    if (!settings.typewriter || seen.includes(seenKey)) {
+      setDialogChars(fullText.length)
+      return undefined
+    }
+    setDialogChars(0)
+    const ticker = setInterval(() => {
+      setDialogChars((prev) => {
+        if (prev >= fullText.length) {
+          clearInterval(ticker)
+          return prev
+        }
+        return prev + 1
+      })
+    }, 18)
+    return () => clearInterval(ticker)
+  }, [storyDialog?.opponent?.id, storyDialog?.phase, storyDialog?.lineIndex, lang, settings.typewriter])
 
   useEffect(() => {
     if (config.minutes === 0 || gameOver || sans.length === 0) return undefined
@@ -323,6 +551,8 @@ export default function App() {
   })
 
   function newGame(nextSetup = setup) {
+    gameGenerationRef.current += 1
+    aiRequestRef.current += 1
     setConfig(nextSetup)
     setPositions([initialState()])
     setSans([])
@@ -344,10 +574,25 @@ export default function App() {
     setClocks({ w: nextSetup.minutes * 60000, b: nextSetup.minutes * 60000 })
   }
 
+  function startStage(stage) {
+    setStoryDialog({ opponent: stage, phase: 'intro', lineIndex: 0 })
+    setDialogChars(0)
+  }
+
+  function beginStoryMatch(stage) {
+    const stageSetup = { mode: 'story', elo: stage.elo, humanColor: 'w', minutes: 0, increment: 0, stageId: stage.id }
+    setSetup(stageSetup)
+    setStoryDialog(null)
+    newGame(stageSetup)
+    setScreen('game')
+  }
+
   function undo() {
     if (sans.length === 0) return
-    let steps = config.mode === 'ai' ? 2 : 1
-    if (config.mode === 'ai' && liveState.turn !== config.humanColor) steps = 1
+    gameGenerationRef.current += 1
+    aiRequestRef.current += 1
+    let steps = config.mode === '2p' ? 1 : 2
+    if (config.mode !== '2p' && liveState.turn !== config.humanColor) steps = 1
     steps = Math.min(steps, sans.length)
     setPositions(positions.slice(0, positions.length - steps))
     setSans(sans.slice(0, sans.length - steps))
@@ -357,7 +602,7 @@ export default function App() {
     setViewIndex(null)
     setSelected(null)
     setDrawOfferFrom(null)
-    if (statsCountedRef.current && config.mode === 'ai') statsCountedRef.current = false
+    if (statsCountedRef.current && config.mode !== '2p') statsCountedRef.current = false
     playSound.select()
   }
 
@@ -423,14 +668,14 @@ export default function App() {
   }
 
   function resign() {
-    const loser = config.mode === 'ai' ? config.humanColor : liveState.turn
+    const loser = config.mode === '2p' ? liveState.turn : config.humanColor
     setConfirmResign(false)
     finishGame(loser === 'w' ? 'black' : 'white', 'resign')
   }
 
   function offerDraw() {
     if (gameOver) return
-    if (config.mode === 'ai') {
+    if (config.mode !== '2p') {
       const aiScore = config.humanColor === 'w' ? -evalCp : evalCp
       if (aiScore <= 60) {
         finishGame('draw', 'agreement')
@@ -444,20 +689,31 @@ export default function App() {
     }
   }
 
+  const displayUsername = profile?.username || ''
+  const displayFlag = profile?.flag ? flagEmoji(profile.flag) : ''
+
   function playerName(color) {
     if (config.mode === '2p') return color === 'w' ? t.player1 : t.player2
-    if (color === config.humanColor) return shortName(googleName) || t.you
-    return `CHEZZY · ${t.level[config.difficulty]}`
+    if (color === config.humanColor) {
+      if (displayUsername) return `${displayFlag} ${displayUsername}`.trim()
+      return shortName(googleName) || t.you
+    }
+    if (config.mode === 'story' && config.stageId) {
+      const opponent = STORY_OPPONENTS[config.stageId - 1]
+      return `${opponent.name} · ${config.elo}`
+    }
+    return `CHEZZY · ${config.elo}`
   }
 
   function pgnName(color) {
     if (config.mode === '2p') return color === 'w' ? 'Player 1' : 'Player 2'
-    if (color === config.humanColor) return 'Muhammad'
-    return `CHEZZY (${TEXT.en.level[config.difficulty]})`
+    if (color === config.humanColor) return displayUsername ? `${displayFlag} ${displayUsername}`.trim() : 'Muhammad'
+    return config.mode === 'story' && config.stageId
+      ? `${STORY_OPPONENTS[config.stageId - 1].name} (${config.elo} Elo)`
+      : `CHEZZY (${config.elo} Elo)`
   }
 
-  function playerRating(color) {
-    if (config.mode === 'ai' && color !== config.humanColor) return LEVEL_RATING[config.difficulty]
+  function playerRating() {
     return null
   }
 
@@ -538,9 +794,11 @@ export default function App() {
     const active = !gameOver && liveState.turn === color
     return (
       <div className={`player-panel ${active ? 'active-turn' : ''}`}>
-        {config.mode === 'ai' && color !== config.humanColor
+        {config.mode === 'story' && color !== config.humanColor && config.stageId
+          ? opponentAvatar(STORY_OPPONENTS[config.stageId - 1], 'avatar opponent-panel-avatar')
+          : config.mode !== '2p' && color !== config.humanColor
           ? <img className="avatar avatar-chezzy" src="/chezzy.svg" alt="CHEZZY" />
-          : config.mode === 'ai' && color === config.humanColor && googleAvatar
+          : config.mode !== '2p' && color === config.humanColor && googleAvatar
             ? <img className="avatar avatar-google" src={googleAvatar} alt={shortName(googleName)} referrerPolicy="no-referrer" />
             : <div className={`avatar avatar-${color}`}>{playerName(color).charAt(0)}</div>}
         <div className="player-meta">
@@ -565,6 +823,205 @@ export default function App() {
     )
   }
 
+
+  function opponentAvatar(opponent, className = 'opponent-avatar') {
+    if (opponent.id === STORY_OPPONENTS.length) {
+      return <img className={className} src="/chezzy.svg" alt="CHEZZY" />
+    }
+    const look = opponent.look
+    return (
+      <svg className={className} viewBox="0 0 96 96" role="img" aria-label={opponent.name}>
+        <rect width="96" height="96" fill={look.shirt} />
+        <circle cx="48" cy="42" r="24" fill={look.skin} stroke="#1c1c28" strokeWidth="3" />
+        {look.hairStyle !== 'bald' && look.hairStyle !== 'cap' && (
+          <path
+            d={look.hairStyle === 'long'
+              ? 'M24 42 Q22 12 48 14 Q74 12 72 42 L76 78 L64 78 L66 40 Q48 28 30 40 L32 78 L20 78 Z'
+              : look.hairStyle === 'bun'
+                ? 'M25 38 Q28 14 48 14 Q68 14 71 38 Q58 26 48 27 Q38 26 25 38 Z'
+                : look.hairStyle === 'spiky'
+                  ? 'M26 36 L32 16 L40 28 L48 12 L56 28 L64 16 L70 36 Q48 24 26 36 Z'
+                  : 'M24 38 Q26 15 48 15 Q70 15 72 38 Q58 27 48 28 Q38 27 24 38 Z'}
+            fill={look.hair}
+            stroke="#1c1c28"
+            strokeWidth="2.5"
+            strokeLinejoin="round"
+          />
+        )}
+        {look.hairStyle === 'bun' && <circle cx="48" cy="13" r="8" fill={look.hair} stroke="#1c1c28" strokeWidth="2.5" />}
+        {look.accessory === 'cap' && (
+          <>
+            <path d="M24 34 Q28 14 48 14 Q68 14 72 34 Z" fill="#ff5d8f" stroke="#1c1c28" strokeWidth="3" />
+            <rect x="18" y="32" width="60" height="7" rx="3" fill="#1c1c28" />
+          </>
+        )}
+        {look.accessory === 'crown' && (
+          <path d="M32 20 L38 6 L46 17 L54 4 L60 17 L66 8 L64 22 Z" fill="#ffd93d" stroke="#1c1c28" strokeWidth="2.5" strokeLinejoin="round" />
+        )}
+        {(look.accessory === 'headphones' || look.accessory === 'headset') && (
+          <>
+            <path d="M24 44 Q24 16 48 16 Q72 16 72 44" fill="none" stroke="#1c1c28" strokeWidth="5" />
+            <rect x="19" y="40" width="10" height="18" rx="4" fill="#ffd93d" stroke="#1c1c28" strokeWidth="2.5" />
+            <rect x="67" y="40" width="10" height="18" rx="4" fill="#ffd93d" stroke="#1c1c28" strokeWidth="2.5" />
+            {look.accessory === 'headset' && <path d="M72 58 Q66 68 54 68" fill="none" stroke="#1c1c28" strokeWidth="3" />}
+          </>
+        )}
+        <circle cx="39" cy="43" r="3" fill="#1c1c28" />
+        <circle cx="57" cy="43" r="3" fill="#1c1c28" />
+        {look.glasses && (
+          <>
+            <circle cx="39" cy="43" r="8" fill="none" stroke="#1c1c28" strokeWidth="2.5" />
+            <circle cx="57" cy="43" r="8" fill="none" stroke="#1c1c28" strokeWidth="2.5" />
+            <line x1="47" y1="43" x2="49" y2="43" stroke="#1c1c28" strokeWidth="2.5" />
+          </>
+        )}
+        {look.beard ? (
+          <path d="M31 50 Q34 72 48 73 Q62 72 65 50 Q56 60 48 60 Q40 60 31 50 Z" fill={look.hair} stroke="#1c1c28" strokeWidth="2.5" />
+        ) : (
+          <path d="M41 56 Q48 61 55 56" fill="none" stroke="#1c1c28" strokeWidth="3" strokeLinecap="round" />
+        )}
+        {look.accessory === 'earring' && <circle cx="71" cy="52" r="3.5" fill="#ffd93d" stroke="#1c1c28" strokeWidth="1.5" />}
+        <path d="M18 96 Q24 74 48 74 Q72 74 78 96 Z" fill={look.shirt} stroke="#1c1c28" strokeWidth="3" />
+        {look.accessory === 'bowtie' && (
+          <path d="M48 80 L36 74 L36 88 Z M48 80 L60 74 L60 88 Z" fill="#ff5d8f" stroke="#1c1c28" strokeWidth="2" />
+        )}
+        {look.accessory === 'scarf' && <rect x="34" y="70" width="28" height="9" rx="4" fill="#ffd93d" stroke="#1c1c28" strokeWidth="2.5" />}
+        {look.accessory === 'whistle' && <circle cx="48" cy="84" r="5" fill="#fffdf5" stroke="#1c1c28" strokeWidth="2.5" />}
+      </svg>
+    )
+  }
+
+  function sceneBackdrop(chapter) {
+    const skies = { 1: '#ffe3a3', 2: '#b8f1e8', 3: '#c3d9ff', 4: '#e3c8ff', 5: '#2b2b3a' }
+    return (
+      <svg className="scene-backdrop" viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <rect width="800" height="450" fill={skies[chapter] || skies[1]} />
+        <circle cx="680" cy="78" r="42" fill={chapter === 5 ? '#fff3b0' : '#ffd93d'} stroke="#1c1c28" strokeWidth="4" />
+        {chapter === 1 && (
+          <>
+            <rect x="60" y="210" width="300" height="170" fill="#fff1d6" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M40 215 L210 145 L380 215 Z" fill="#ff5d8f" stroke="#1c1c28" strokeWidth="5" />
+            <rect x="95" y="285" width="230" height="18" fill="#8a5a33" stroke="#1c1c28" strokeWidth="4" />
+            <rect x="470" y="250" width="240" height="130" fill="#ffe3ee" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M455 252 L590 195 L725 252 Z" fill="#4ecdc4" stroke="#1c1c28" strokeWidth="5" />
+          </>
+        )}
+        {chapter === 2 && (
+          <>
+            <rect x="180" y="110" width="440" height="270" fill="#fffdf5" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M160 115 L400 40 L640 115 Z" fill="#2b2b3a" stroke="#1c1c28" strokeWidth="5" />
+            {[230, 330, 430, 530].map((x) => <rect key={x} x={x} y="165" width="52" height="70" fill="#7fe7dc" stroke="#1c1c28" strokeWidth="4" />)}
+            <rect x="365" y="285" width="70" height="95" fill="#ff8fab" stroke="#1c1c28" strokeWidth="4" />
+          </>
+        )}
+        {chapter === 3 && (
+          <>
+            <path d="M0 450 L180 190 L330 450 Z" fill="#54a0ff" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M250 450 L470 130 L700 450 Z" fill="#5f27cd" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M520 450 L680 230 L800 450 Z" fill="#ff9f43" stroke="#1c1c28" strokeWidth="5" />
+            {[120, 300, 480, 660].map((x) => <path key={x} d={`M${x} 30 L${x + 45} 210 L${x + 90} 30 Z`} fill="#fff3b0" opacity="0.55" />)}
+          </>
+        )}
+        {chapter === 4 && (
+          <>
+            <path d="M0 450 L260 120 L430 450 Z" fill="#9b7ede" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M330 450 L560 70 L800 450 Z" fill="#6c5ce7" stroke="#1c1c28" strokeWidth="5" />
+            <path d="M515 145 L560 70 L605 145 L575 128 L560 150 L545 128 Z" fill="#fffdf5" stroke="#1c1c28" strokeWidth="4" />
+          </>
+        )}
+        {chapter === 5 && (
+          <>
+            <path d="M0 450 L300 150 L520 450 Z" fill="#3d3d55" stroke="#ffd93d" strokeWidth="4" />
+            <path d="M330 450 L580 90 L800 450 Z" fill="#23232f" stroke="#ffd93d" strokeWidth="4" />
+            <path d="M520 170 L545 120 L575 155 L600 105 L625 155 L655 120 L645 185 L530 185 Z" fill="#ffd93d" stroke="#1c1c28" strokeWidth="4" />
+            {[90, 190, 300, 700].map((x, i) => <circle key={x} cx={x} cy={60 + i * 28} r="4" fill="#fff3b0" />)}
+          </>
+        )}
+        <rect y="380" width="800" height="70" fill={chapter === 5 ? '#171722' : '#8a5a33'} />
+      </svg>
+    )
+  }
+
+  function markDialogSeen(opponent, phase) {
+    try {
+      const seen = JSON.parse(localStorage.getItem('chezztro-seen-dialogs') || '[]')
+      const key = `${opponent.id}-${phase}`
+      if (!seen.includes(key)) localStorage.setItem('chezztro-seen-dialogs', JSON.stringify([...seen, key]))
+    } catch {}
+  }
+
+  const storyDialogOverlay = storyDialog ? (() => {
+    const { opponent, phase, lineIndex } = storyDialog
+    const lines = STORY_DIALOGUE[opponent.id][phase]
+    const line = lines[Math.min(lineIndex, lines.length - 1)]
+    const speaker = line[0]
+    const fullText = (lang === 'en' ? line[2] : line[1]).replaceAll('{player}', profile?.username || t.you)
+    const shownText = fullText.slice(0, dialogChars)
+    const isLast = lineIndex >= lines.length - 1
+    const speakerName = speaker === 'chezzy'
+      ? 'CHEZZY'
+      : speaker === 'player'
+        ? (profile?.username ? `${displayFlag} ${profile.username}`.trim() : t.you)
+        : opponent.name
+    const finishDialog = () => {
+      markDialogSeen(opponent, phase)
+      if (phase === 'intro') beginStoryMatch(opponent)
+      else setStoryDialog(null)
+    }
+    const advance = () => {
+      if (dialogChars < fullText.length) {
+        setDialogChars(fullText.length)
+      } else if (isLast) {
+        finishDialog()
+      } else {
+        setStoryDialog({ opponent, phase, lineIndex: lineIndex + 1 })
+        setDialogChars(0)
+      }
+    }
+    return (
+      <div className={`vn-overlay scene-chapter-${opponent.chapter}`} role="dialog" aria-modal="true" aria-label={opponent.name}>
+        {sceneBackdrop(opponent.chapter)}
+        <div className="vn-chapter-label">
+          {STORY_CHAPTERS[opponent.chapter - 1].name[lang]} · {t.stageLabel(opponent.id)} · {t.stageElo(opponent.elo)}
+        </div>
+        <div className="vn-characters">
+          <div className={`vn-character vn-opponent ${speaker === 'opponent' ? 'vn-speaking' : ''}`}>
+            {opponentAvatar(opponent, 'vn-avatar')}
+            <div className="vn-nameplate">{opponent.name}<span>{opponent.title[lang]}</span></div>
+          </div>
+          {opponent.id !== STORY_OPPONENTS.length && (
+            <div className={`vn-character vn-guide ${speaker === 'chezzy' ? 'vn-speaking' : ''}`}>
+              <img className="vn-avatar" src="/chezzy.svg" alt="CHEZZY" />
+              <div className="vn-nameplate">CHEZZY<span>{t.adventure}</span></div>
+            </div>
+          )}
+        </div>
+        <div className="vn-dialog" onClick={advance}>
+          <div className="vn-speaker">{speakerName}</div>
+          <p className="vn-text">{shownText}<span className="vn-caret">{dialogChars < fullText.length ? '▌' : ' ▼'}</span></p>
+          <div className="vn-actions">
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={(event) => { event.stopPropagation(); finishDialog() }}
+            >
+              {t.dialogSkip} ⏭
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-primary"
+              onClick={(event) => { event.stopPropagation(); advance() }}
+            >
+              {isLast && dialogChars >= fullText.length
+                ? (phase === 'intro' ? `▶ ${t.startMatch}` : t.dialogNext)
+                : `${t.dialogNext} ▶`}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  })() : null
+
   const langToggle = (
     <div className="lang-toggle" role="group" aria-label="Language / Bahasa">
       <button type="button" className={lang === 'id' ? 'lang-active' : ''} onClick={() => setLang('id')}>ID</button>
@@ -577,11 +1034,77 @@ export default function App() {
       {googleAvatar && (
         <img className="account-avatar" src={googleAvatar} alt={shortName(googleName)} referrerPolicy="no-referrer" />
       )}
-      <span className="account-name">{shortName(googleName)}</span>
+      <button type="button" className="account-name account-edit" title={t.editProfile} onClick={openProfileEditor}>
+        {displayUsername ? `${displayFlag} ${displayUsername}`.trim() : shortName(googleName)} ✎
+      </button>
       <span className="streak-pill" title={t.streakLabel(profile?.currentStreak ?? 0)}>
         🔥 {profile?.currentStreak ?? 0}
       </span>
       <button type="button" className="account-signout" onClick={signOut}>{t.signOut}</button>
+    </div>
+  ) : null
+
+  const fullscreenButton = (
+    <button
+      type="button"
+      className="btn btn-small fullscreen-btn"
+      title={isFullscreen ? t.exitFullscreen : t.fullscreen}
+      aria-label={isFullscreen ? t.exitFullscreen : t.fullscreen}
+      onClick={toggleFullscreen}
+    >
+      ⛶
+    </button>
+  )
+
+  const screenNoticeBar = screenNotice ? (
+    <div className="auth-notice" role="status">{t.fullscreenFailed}</div>
+  ) : null
+
+  const profileModal = profileEditorOpen ? (
+    <div className="profile-overlay" role="dialog" aria-modal="true" aria-label={t.chooseUsernameTitle}>
+      <div className="profile-box">
+        <img className="profile-chezzy" src="/chezzy.svg" alt="CHEZZY" />
+        <h2>{t.chooseUsernameTitle}</h2>
+        <p>{t.chooseUsernameText}</p>
+        <label className="field">
+          {t.usernameLabel}
+          <input
+            className="username-input"
+            value={profileForm.username}
+            maxLength={16}
+            autoFocus
+            placeholder="PemainRetro"
+            onChange={(e) => {
+              setProfileForm({ ...profileForm, username: e.target.value })
+              setProfileError('')
+            }}
+          />
+          <span className="field-hint">{t.usernameHint}</span>
+        </label>
+        <div className="field">
+          {t.flagLabel}
+          <div className="flag-grid">
+            {COUNTRIES.map((country) => (
+              <button
+                key={country.code}
+                type="button"
+                title={country.name[lang]}
+                aria-label={country.name[lang]}
+                className={`flag-btn ${profileForm.flag === country.code ? 'flag-active' : ''}`}
+                onClick={() => setProfileForm({ ...profileForm, flag: country.code })}
+              >
+                <span className="flag-emoji">{flagEmoji(country.code)}</span>
+                <span className="flag-code">{country.code}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        {profileError && <div className="notice profile-error">{profileError}</div>}
+        <div className="gameover-actions">
+          <button type="button" className="btn btn-primary" onClick={saveProfileIdentity}>{t.saveProfile}</button>
+          <button type="button" className="btn" onClick={() => setProfileEditorOpen(false)}>{t.cancel}</button>
+        </div>
+      </div>
     </div>
   ) : null
 
@@ -601,8 +1124,8 @@ export default function App() {
 
   if (screen === 'landing') {
     return (
-      <div className="page landing">
-        <div className="landing-tools">{langToggle}</div>
+      <div className="page landing" ref={rootRef}>
+        <div className="landing-tools">{fullscreenButton}{langToggle}</div>
         <div className="landing-hero">
           <div className="landing-copy">
             <h1>CHEZ<span>ZTRO</span></h1>
@@ -614,6 +1137,9 @@ export default function App() {
                   <button type="button" className="btn landing-play" onClick={() => setScreen('game')}>
                     ▶ {t.play}
                   </button>
+                  <button type="button" className="btn landing-adventure" onClick={() => setScreen('adventure')}>
+                    🗺 {t.adventure}
+                  </button>
                 </>
               ) : (
                 <>
@@ -623,11 +1149,15 @@ export default function App() {
                   <button type="button" className="btn landing-guest" onClick={() => setScreen('game')}>
                     {t.playAsGuest}
                   </button>
+                  <button type="button" className="btn landing-adventure" onClick={() => setScreen('adventure')}>
+                    🗺 {t.adventure}
+                  </button>
                   <p className="landing-guest-note">{t.landingGuestNote}</p>
                 </>
               )}
             </div>
             {authNoticeBar}
+            {screenNoticeBar}
           </div>
           <div className="landing-visual">
             <div className="landing-board" aria-hidden="true">
@@ -660,15 +1190,106 @@ export default function App() {
             <h2>{t.featureStreak}</h2>
             <p>{t.featureStreakText}</p>
           </div>
+          <div className="landing-card card-pink">
+            <span className="landing-card-icon">🗺</span>
+            <h2>{t.featureAdventure}</h2>
+            <p>{t.featureAdventureText}</p>
+          </div>
         </div>
         <footer className="footer">{t.footer}</footer>
+        {profileModal}
+        {storyDialogOverlay}
+      </div>
+    )
+  }
+
+  if (screen === 'adventure') {
+    return (
+      <div className="page adventure-page" ref={rootRef}>
+        <header className="masthead adventure-masthead">
+          <div className="header-tools">
+            <button type="button" className="btn btn-small home-btn" onClick={() => setScreen('landing')}>
+              ⌂ {t.home}
+            </button>
+            {user ? accountChip : (
+              <button type="button" className="btn btn-small signin-btn" onClick={signInWithGoogle}>
+                {t.signInGoogle}
+              </button>
+            )}
+            {fullscreenButton}
+            {langToggle}
+          </div>
+          <h1>{t.adventureTitle}</h1>
+          <p className="adventure-intro">{t.adventureIntro}</p>
+          <div className="adventure-total">{t.starsTotal(totalStoryStars(adventure), STORY_OPPONENTS.length * 3)} · {t.starRule}</div>
+          {authNoticeBar}
+          {screenNoticeBar}
+        </header>
+        <div className="story-guide">
+          <img src="/chezzy.svg" alt="CHEZZY" />
+          <div>
+            <strong>{t.yourTitle}: {playerTitle(adventure, lang)}</strong>
+            <span>{t.chezzyGuide}</span>
+          </div>
+        </div>
+        <div className="adventure-map">
+          {STORY_CHAPTERS.map((chapter) => (
+            <div key={chapter.id} className={`story-chapter scene-chapter-${chapter.id}`}>
+              {sceneBackdrop(chapter.id)}
+              <h2 className="chapter-title">{chapter.name[lang]}</h2>
+              <div className="chapter-stages">
+                {STORY_OPPONENTS.filter((stage) => stage.chapter === chapter.id).map((stage) => {
+                  const locked = stage.id > adventure.unlocked
+                  const stars = adventure.stars[stage.id] || 0
+                  const boss = stage.id === STORY_OPPONENTS.length
+                  const current = stage.id === adventure.unlocked && stars === 0
+                  return (
+                    <div key={stage.id} className={`stage-row ${stage.id % 2 === 0 ? 'stage-right' : 'stage-left'}`}>
+                      <div className={`stage-node ${locked ? 'stage-locked' : ''} ${boss ? 'stage-boss' : ''} ${stars > 0 ? 'stage-cleared' : ''} ${current ? 'stage-current' : ''}`}>
+                        <div className="stage-avatar-wrap">
+                          {opponentAvatar(stage, `stage-avatar ${locked ? 'avatar-silhouette' : ''}`)}
+                          {locked && <span className="stage-lock">🔒</span>}
+                        </div>
+                        <div className="stage-copy">
+                          <div className="stage-kicker">
+                            {t.stageLabel(stage.id)}{boss ? ` · 👑 ${t.bossStage}` : ''} · {locked ? '??? Elo' : t.stageElo(stage.elo)}
+                          </div>
+                          <h2>{locked ? t.lockedOpponent : stage.name}</h2>
+                          <div className="stage-title">{locked ? t.lockedHint : stage.title[lang]}</div>
+                          <p>{locked ? t.lockedHint : stage.story[lang]}</p>
+                          {current && <div className="you-are-here">📍 {t.youAreHere} · {playerTitle(adventure, lang)}</div>}
+                          <div className="stage-stars" aria-label={`${stars}/3`}>
+                            {[1, 2, 3].map((n) => (
+                              <span key={n} className={n <= stars ? 'star-on' : 'star-off'}>★</span>
+                            ))}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary stage-play"
+                          disabled={locked}
+                          onClick={() => startStage(stage)}
+                        >
+                          {locked ? t.stageLocked : `▶ ${t.playStage}`}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+        <footer className="footer">{t.footer}</footer>
+        {profileModal}
+        {storyDialogOverlay}
       </div>
     )
   }
 
   return (
-    <div className="page">
-      <header className="masthead">
+    <div className="page game-page" ref={rootRef}>
+      <header className="masthead game-masthead">
         <div className="header-tools">
           <button type="button" className="btn btn-small home-btn" onClick={() => setScreen('landing')}>
             ⌂ {t.home}
@@ -678,10 +1299,17 @@ export default function App() {
               {t.signInGoogle}
             </button>
           )}
+          {fullscreenButton}
           {langToggle}
         </div>
         <h1 className="title-home" onClick={() => setScreen('landing')}>CHEZ<span>ZTRO</span></h1>
+        {config.mode === 'story' && config.stageId && (
+          <div className="stage-banner">
+            {t.stageLabel(config.stageId)} · {STORY_OPPONENTS[config.stageId - 1].name} · {t.stageElo(config.elo)}
+          </div>
+        )}
         {authNoticeBar}
+        {screenNoticeBar}
       </header>
 
       <main className="layout">
@@ -776,8 +1404,33 @@ export default function App() {
                       <p className="gameover-meta">
                         {t.movesCount(sans.length, Math.floor(durationSeconds / 60), durationSeconds % 60)}
                       </p>
+                      {config.mode === 'story' && (
+                        <p className="adventure-dialog">
+                          {result.winner === 'draw'
+                            ? t.adventureDraw
+                            : (result.winner === 'white') === (config.humanColor === 'w')
+                              ? t.adventureWin
+                              : t.adventureLose}
+                        </p>
+                      )}
                       <div className="gameover-actions">
-                        <button type="button" className="btn btn-primary" onClick={() => newGame(config)}>{t.playAgain}</button>
+                        {config.mode === 'story' && config.stageId < STORY_OPPONENTS.length
+                          && result.winner !== 'draw'
+                          && (result.winner === 'white') === (config.humanColor === 'w') && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => startStage(STORY_OPPONENTS[config.stageId])}
+                          >
+                            {t.nextStage} ▶
+                          </button>
+                        )}
+                        <button type="button" className="btn btn-primary" onClick={() => newGame(config)}>
+                          {config.mode === 'story' ? t.retryStage : t.playAgain}
+                        </button>
+                        {config.mode === 'story' && (
+                          <button type="button" className="btn" onClick={() => setScreen('adventure')}>{t.backToMap}</button>
+                        )}
                         <button type="button" className="btn" onClick={copyPgn}>{pgnCopied ? t.pgnCopied : t.copyPgn}</button>
                         <button type="button" className="btn" onClick={() => setViewIndex(0)}>{t.review}</button>
                       </div>
@@ -839,19 +1492,25 @@ export default function App() {
             <h3>{t.setupTitle}</h3>
             <label className="field">
               {t.mode}
-              <select value={setup.mode} onChange={(e) => setSetup({ ...setup, mode: e.target.value })}>
+              <select value={setup.mode} onChange={(e) => setSetup({ ...setup, mode: e.target.value, stageId: null })}>
                 <option value="ai">{t.vsChezzy}</option>
+                <option value="story">🗺 {t.adventure}</option>
                 <option value="2p">{t.twoPlayers}</option>
               </select>
             </label>
+            {setup.mode === 'story' && (
+              <button type="button" className="btn btn-primary btn-wide" onClick={() => setScreen('adventure')}>
+                🗺 {t.backToMap} · {t.starsTotal(totalStoryStars(adventure), STORY_OPPONENTS.length * 3)}
+              </button>
+            )}
             {setup.mode === 'ai' && (
               <>
                 <label className="field">
                   {t.chezzyLevel}
-                  <select value={setup.difficulty} onChange={(e) => setSetup({ ...setup, difficulty: e.target.value })}>
-                    <option value="mudah">{t.level.mudah} (600)</option>
-                    <option value="sedang">{t.level.sedang} (1100)</option>
-                    <option value="sulit">{t.level.sulit} (1600)</option>
+                  <select value={setup.elo} onChange={(e) => setSetup({ ...setup, elo: Number(e.target.value) })}>
+                    {ELO_CHOICES.map((elo) => (
+                      <option key={elo} value={elo}>{elo} Elo · {t.eloName[elo]}</option>
+                    ))}
                   </select>
                 </label>
                 <label className="field">
@@ -941,6 +1600,10 @@ export default function App() {
               <input type="checkbox" checked={settings.sound} onChange={(e) => setSettings({ ...settings, sound: e.target.checked })} />
               {t.blipSound}
             </label>
+            <label className="toggle">
+              <input type="checkbox" checked={settings.typewriter !== false} onChange={(e) => setSettings({ ...settings, typewriter: e.target.checked })} />
+              {t.typewriterSetting}
+            </label>
             <label className="field">
               {t.boardColor}
               <select value={settings.boardTheme} onChange={(e) => setSettings({ ...settings, boardTheme: e.target.value })}>
@@ -960,17 +1623,17 @@ export default function App() {
                   <span>{t.longestStreak(profile.longestStreak ?? 0)}</span>
                 </div>
                 <div className="stat-row">
-                  <span>{shortName(googleName)}</span>
+                  <span>{displayUsername ? `${displayFlag} ${displayUsername}`.trim() : shortName(googleName)}</span>
                   <span>{t.onlineRecord(profile.wins ?? 0, profile.draws ?? 0, profile.losses ?? 0)}</span>
                 </div>
               </>
             ) : (
               <p className="guest-streak">{t.guestStreakInvite}</p>
             )}
-            {Object.keys(t.level).map((level) => (
-              <div key={level} className="stat-row">
-                <span>{t.level[level]}</span>
-                <span>{t.statLine(stats[level])}</span>
+            {ELO_CHOICES.map((elo) => (
+              <div key={elo} className="stat-row">
+                <span>CHEZZY · {elo}</span>
+                <span>{t.statLine(stats[elo] || { w: 0, l: 0, d: 0 })}</span>
               </div>
             ))}
           </div>
@@ -980,6 +1643,8 @@ export default function App() {
       <footer className="footer">
         {t.footer}
       </footer>
+      {profileModal}
+      {storyDialogOverlay}
     </div>
   )
 }
