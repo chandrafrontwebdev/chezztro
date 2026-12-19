@@ -8,6 +8,10 @@ or against a friend on the same screen.
 
 ![Chezztro board](screenshots/board-desktop.png)
 
+![Story Mode map](screenshots/story-map.png)
+
+![Story Mode dialog](screenshots/story-dialog.png)
+
 ## Features
 
 - **Full chess rules, hand-written engine** — legal moves for every piece,
@@ -15,10 +19,39 @@ or against a friend on the same screen.
   through or into check), en passant (including the pinned-pawn edge case),
   promotion with a piece picker, fifty-move rule, threefold repetition and
   insufficient-material draws. No chess library is used; the engine lives in
-  `src/chess/engine.js` and is covered by 25 Node tests.
-- **Play vs computer** — minimax search with alpha-beta pruning, material and
-  piece-square evaluation, three levels (Easy / Medium / Hard). Play as
-  White or Black.
+  `src/chess/engine.js` and is covered by 35 Node tests.
+- **Play vs CHEZZY by Elo** — pick 400, 800, 1200, 1600 or 2000 Elo.
+  Search runs in a Web Worker (negamax, alpha-beta, quiescence, move
+  ordering with MVV-LVA/killer/history, iterative deepening with a hard
+  time cap), so the UI and clock never freeze and replies feel instant.
+  Lower Elo levels play shallower and sometimes pick a measured
+  suboptimal move from the scored candidate list — never a random move.
+  Higher Elo always plays the best move it finds. Play as White or Black.
+  The Elo numbers are honest estimates for this engine, not official
+  ratings. Mapping: 400 = depth 1, 100 ms, 50% chance to pick from the
+  top 8 moves within 420 cp; 800 = depth 2, 220 ms, 30%, top 6 within
+  300 cp; 1200 = depth 3, 480 ms, 15%, top 4 within 180 cp; 1600 =
+  depth 4, 850 ms, 5%, top 3 within 90 cp; 2000 = depth 5, 1200 ms, no
+  blunders. Story opponents interpolate between these anchors up to the
+  2600 Elo final boss (depth 6, 1300 ms).
+- **Story Mode: Road to Grandmaster** — 16 opponents unlocked one by one,
+  from a coffee-stall friend (300 Elo) through the city club and the world
+  stage to parody Grandmasters and finally CHEZZY himself (2600 Elo).
+  Five chapters with their own retro backdrops, visual-novel dialogues
+  before and after every match (typewriter text, skip button, Indonesian
+  and English), original caricature avatars, 1-3 stars per opponent
+  (win / queen survives / checkmate), and a player title that climbs from
+  Beginner to Grandmaster. Progress saves to Firestore when signed in and
+  to `localStorage` as a guest. The Grandmaster names are playful
+  parodies with deliberately different looks, not the real people.
+- **Username + flag** — after Google sign-in you pick your own username
+  (3-16 letters, numbers or underscore) and a country flag from a grid of
+  32 countries. They show on the player panel, account chip and PGN
+  instead of your Google name, and can be changed any time from the chip.
+  Usernames are format-validated but not checked for global uniqueness.
+- **Fullscreen** — a ⛶ button on the landing, story map and game screens
+  expands the board to fill the screen; the desktop layout also uses a
+  larger board with less empty space.
 - **Landing page first** — sign in with Google for the online daily streak,
   or hit Play as Guest and jump straight into the full game.
 - **Two players, one screen** — pass-and-play on the same device.
@@ -30,13 +63,30 @@ or against a friend on the same screen.
   difference, player panels with names and ratings.
 - **Move history in algebraic notation** — click any move to review that
   position, step with the navigation buttons, jump back to live.
+- **Move classification** — every move is graded in a separate worker
+  (Brilliant !!, Great !, Best, Excellent, Good, Book, Inaccuracy ?!,
+  Mistake ?, Blunder ??) from the centipawn loss against the engine's
+  best move: Best within 10 cp, Excellent within 25, Good within 50,
+  Inaccuracy 51-120, Mistake 121-300, Blunder over 300. Book covers
+  common opening moves in the first 10 moves. Brilliant needs a real
+  sacrifice (material given up, or a piece left en prise worth at least
+  200 cp more than what it captured) while the position stays at least
+  equal. Great is the only move that saves or clearly wins. Badges show
+  on the destination square and in the history, and the game-over card
+  summarizes counts plus accuracy per player. Classification never
+  delays CHEZZY's reply.
+- **CHEZZY thug-life pawn** — gold chain, shades and a troll grin;
+  the final-boss version wears a crown on top.
 - **Draw offers and resign** with confirmation. The computer accepts a draw
-  when it is not better.
+  when it is not better. Every game-ending or game-changing button
+  (draw, resign, new game, undo, flip, restart with settings, leaving
+  mid-game, sign out) asks first in a retro modal, so a misclick
+  cannot ruin a game. Esc or clicking outside cancels.
 - **PGN export** — copy a proper PGN with headers to the clipboard.
 - **Settings saved locally** — coordinates, move hints, retro blip sounds
   (WebAudio, no audio files), three retro board color themes.
 - **Local stats** — wins, draws and losses against the computer per level,
-  stored in `localStorage`.
+  stored in `localStorage`, per Elo level.
 - **Google sign-in + daily streak** — sign in with Google via Firebase
   Auth; finishing a game against CHEZZY updates your online streak
   (🔥 days in a row, Asia/Jakarta dates) and win/draw/loss record in a
@@ -103,14 +153,15 @@ will refuse to open there.
 When you finish a game against CHEZZY while signed in, your streak updates:
 same day keeps the streak, playing again the next day (Asia/Jakarta) adds
 one, and skipping a day resets it to 1. Wins, draws and losses are counted
-alongside in `profiles/{uid}` (`displayName`, `photoURL`, `currentStreak`,
-`longestStreak`, `lastPlayedDate`, `wins`, `draws`, `losses`, `updatedAt`).
+alongside in `profiles/{uid}` (`username`, `flag`, `story` progress,
+`displayName`, `photoURL`, `currentStreak`, `longestStreak`,
+`lastPlayedDate`, `wins`, `draws`, `losses`, `updatedAt`).
 
 ## Tech stack
 
 - React 18 + Vite
-- Hand-written chess engine (move generation, SAN, minimax AI) in plain
-  JavaScript — zero chess dependencies
+- Hand-written chess engine (move generation, SAN, negamax AI in a Web
+  Worker) in plain JavaScript — zero chess dependencies
 - WebAudio for synthesized retro sound effects
 - `localStorage` for settings and local stats
 - Firebase (Authentication with Google sign-in + Cloud Firestore) for the
@@ -120,13 +171,18 @@ alongside in `profiles/{uid}` (`displayName`, `photoURL`, `currentStreak`,
 
 ```
 src/
-  App.jsx          game UI: board, panels, clock, history, settings, auth
+  App.jsx          game UI: board, panels, clock, history, settings, auth,
+                   story map and visual-novel dialogues
   i18n.js          Indonesian / English UI text
-  styles.css       retro playful theme
+  story.js         Story Mode opponents, chapters, titles, progress logic
+  story-dialogue.js  visual-novel dialogue for all 16 opponents (ID/EN)
+  profile.js       country flags and username validation
+  styles.css       retro playful theme, chapter scenes, fullscreen layout
   sound.js         WebAudio blips
   firebase.js      Firebase app, Auth and Firestore setup
   chess/
-    engine.js      rules, move generation, SAN, evaluation, AI search
+    engine.js      rules, move generation, SAN, evaluation, Elo AI search
+    ai-worker.js   Web Worker running the AI search off the main thread
 tests/
-  engine.test.mjs  25 rule and AI tests, run with plain Node
+  engine.test.mjs  30 rule, AI, story and profile tests, plain Node
 ```
