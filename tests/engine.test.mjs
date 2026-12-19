@@ -4,10 +4,10 @@ import {
   moveToSan, squareIndex, findBestMove, findMoveForElo, eloConfig, positionKey, timeoutResult,
 } from '../src/chess/engine.js'
 import {
-  STORY_OPPONENTS, STORY_CHAPTERS, applyStoryWin, mergeStory, playerTitle, totalStoryStars,
+  STORY_OPPONENTS, STORY_CHAPTERS, applyStoryWin, mergeStory, playerTitle, totalStoryStars, storyTimeControl,
 } from '../src/story.js'
 import { STORY_DIALOGUE } from '../src/story-dialogue.js'
-import { COUNTRIES, flagEmoji, validUsername } from '../src/profile.js'
+import { COUNTRIES, flagEmoji, validUsername, AVATAR_TEMPLATES, avatarTemplate, validAvatarId } from '../src/profile.js'
 import { classifyMove, summarizeClassifications } from '../src/chess/classify.js'
 
 let passed = 0
@@ -359,6 +359,28 @@ check('ringkasan klasifikasi menghitung akurasi per pemain', () => {
   assert.equal(summary.w.counts.blunder, 1)
   assert.equal(summary.w.accuracy, 55)
   assert.equal(summary.b.accuracy, 100)
+})
+
+
+check('template avatar user 10 karakter 5 cowok 5 cewek', () => {
+  assert.equal(AVATAR_TEMPLATES.length, 10)
+  assert.equal(AVATAR_TEMPLATES.filter((a) => a.gender === 'm').length, 5)
+  assert.equal(AVATAR_TEMPLATES.filter((a) => a.gender === 'f').length, 5)
+  assert.equal(new Set(AVATAR_TEMPLATES.map((a) => a.id)).size, 10)
+  for (const template of AVATAR_TEMPLATES) {
+    assert.ok(validAvatarId(template.id))
+    assert.ok(template.name.id && template.name.en)
+  }
+  assert.equal(validAvatarId('ngasal'), false)
+  assert.equal(avatarTemplate('ngasal').id, AVATAR_TEMPLATES[0].id)
+})
+
+check('waktu story dikunci per bab', () => {
+  assert.deepEqual(storyTimeControl(STORY_OPPONENTS[0]), { minutes: 10, increment: 2 })
+  assert.deepEqual(storyTimeControl(STORY_OPPONENTS[5]), { minutes: 10, increment: 2 })
+  assert.deepEqual(storyTimeControl(STORY_OPPONENTS[6]), { minutes: 15, increment: 10 })
+  assert.deepEqual(storyTimeControl(STORY_OPPONENTS[13]), { minutes: 15, increment: 10 })
+  assert.deepEqual(storyTimeControl(STORY_OPPONENTS[15]), { minutes: 20, increment: 10 })
 })
 
 console.log(`\n${passed} tes lolos semua.`)
