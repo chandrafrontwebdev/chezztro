@@ -447,61 +447,243 @@ export function evaluate(state) {
   return score
 }
 
-function orderedMoves(state) {
-  return legalMoves(state).sort((a, b) => {
-    const scoreOf = (move) => (move.captured ? PIECE_VALUES[move.captured.toLowerCase()] * 10 - PIECE_VALUES[move.piece.toLowerCase()] : 0) + (move.promotion ? 900 : 0)
-    return scoreOf(b) - scoreOf(a)
-  })
+export const ELO_ANCHORS = [
+  { elo: 400, maxDepth: 1, timeMs: 100, blunderChance: 0.5, blunderWindowCp: 420, blunderPool: 8 },
+  { elo: 800, maxDepth: 2, timeMs: 220, blunderChance: 0.3, blunderWindowCp: 300, blunderPool: 6 },
+  { elo: 1200, maxDepth: 3, timeMs: 480, blunderChance: 0.15, blunderWindowCp: 180, blunderPool: 4 },
+  { elo: 1600, maxDepth: 4, timeMs: 850, blunderChance: 0.05, blunderWindowCp: 90, blunderPool: 3 },
+  { elo: 2000, maxDepth: 5, timeMs: 1200, blunderChance: 0, blunderWindowCp: 0, blunderPool: 1 },
+  { elo: 2400, maxDepth: 6, timeMs: 1300, blunderChance: 0, blunderWindowCp: 0, blunderPool: 1 },
+  { elo: 2600, maxDepth: 6, timeMs: 1300, blunderChance: 0, blunderWindowCp: 0, blunderPool: 1 },
+]
+
+export function eloConfig(elo) {
+  const target = Math.max(300, Math.min(2600, Number(elo) || 1200))
+  const upper = ELO_ANCHORS.find((anchor) => anchor.elo >= target) || ELO_ANCHORS[ELO_ANCHORS.length - 1]
+  const lower = [...ELO_ANCHORS].reverse().find((anchor) => anchor.elo <= target) || ELO_ANCHORS[0]
+  if (upper.elo === lower.elo) return { ...upper }
+  const ratio = (target - lower.elo) / (upper.elo - lower.elo)
+  const mix = (key) => lower[key] + (upper[key] - lower[key]) * ratio
+  return {
+    elo: target,
+    maxDepth: Math.max(1, Math.round(mix('maxDepth'))),
+    timeMs: Math.round(mix('timeMs')),
+    blunderChance: mix('blunderChance'),
+    blunderWindowCp: Math.round(mix('blunderWindowCp')),
+    blunderPool: Math.max(1, Math.round(mix('blunderPool'))),
+  }
 }
 
-function minimax(state, depth, alpha, beta, ply) {
-  const moves = orderedMoves(state)
+const MATE_SCORE = 100000
+
+function moveOrderScore(move, context, ply) {
+  let score = 0
+  if (move.captured) {
+    score += 100000 + PIECE_VALUES[move.captured.toLowerCase()] * 10 - PIECE_VALUES[move.piece.toLowerCase()] / 10
+  }
+  if (move.promotion) score += 90000 + PIECE_VALUES[move.promotion]
+  if (context) {
+    const killers = context.killers[ply] || []
+    if (killers[0] === move.from * 64 + move.to) score += 80000
+    else if (killers[1] === move.from * 64 + move.to) score += 70000
+    score += Math.min(60000, context.history[move.from * 64 + move.to] || 0)
+  }
+  return score
+}
+
+function orderedMoves(state, context = null, ply = 0, capturesOnly = false) {
+  let moves = legalMoves(state)
+  if (capturesOnly) moves = moves.filter((move) => move.captured || move.promotion)
+  return moves
+    .map((move) => ({ move, order: moveOrderScore(move, context, ply) }))
+    .sort((a, b) => b.order - a.order)
+    .map(({ move }) => move)
+}
+
+function checkDeadline(context) {
+  context.nodes += 1
+  if ((context.nodes & 1023) === 0 && Date.now() >= context.deadline) {
+    throw context.timeoutError
+  }
+}
+
+function relativeEvaluate(state) {
+  const score = evaluate(state)
+  return state.turn === 'w' ? score : -score
+}
+
+function quiescence(state, alpha, beta, ply, context) {
+  checkDeadline(context)
+  const inCheck = isInCheck(state, state.turn)
+  if (!inCheck) {
+    const standPat = relativeEvaluate(state)
+    if (standPat >= beta) return beta
+    if (standPat > alpha) alpha = standPat
+    if (ply >= 8) return alpha
+  }
+  const moves = orderedMoves(state, context, ply, !inCheck)
   if (moves.length === 0) {
-    if (isInCheck(state, state.turn)) {
-      return state.turn === 'w' ? -100000 + ply : 100000 - ply
-    }
-    return 0
+    return inCheck ? -MATE_SCORE + ply : alpha
   }
-  if (depth === 0 || state.halfmove >= 100 || insufficientMaterial(state.board)) {
-    return evaluate(state)
-  }
-  if (state.turn === 'w') {
-    let best = -Infinity
-    for (const move of moves) {
-      best = Math.max(best, minimax(applyMove(state, move), depth - 1, alpha, beta, ply + 1))
-      alpha = Math.max(alpha, best)
-      if (beta <= alpha) break
-    }
-    return best
-  }
-  let best = Infinity
   for (const move of moves) {
-    best = Math.min(best, minimax(applyMove(state, move), depth - 1, alpha, beta, ply + 1))
-    beta = Math.min(beta, best)
-    if (beta <= alpha) break
+    const score = -quiescence(applyMove(state, move), -beta, -alpha, ply + 1, context)
+    if (score >= beta) return beta
+    if (score > alpha) alpha = score
+  }
+  return alpha
+}
+
+function negamax(state, depth, alpha, beta, ply, context) {
+  checkDeadline(context)
+  if (state.halfmove >= 100 || insufficientMaterial(state.board)) return 0
+  if (depth === 0) return quiescence(state, alpha, beta, ply, context)
+  const moves = orderedMoves(state, context, ply)
+  if (moves.length === 0) {
+    return isInCheck(state, state.turn) ? -MATE_SCORE + ply : 0
+  }
+  let best = -Infinity
+  for (const move of moves) {
+    const score = -negamax(applyMove(state, move), depth - 1, -beta, -alpha, ply + 1, context)
+    if (score > best) best = score
+    if (score > alpha) alpha = score
+    if (alpha >= beta) {
+      if (!move.captured) {
+        const key = move.from * 64 + move.to
+        const killers = context.killers[ply] || (context.killers[ply] = [])
+        if (killers[0] !== key) {
+          killers[1] = killers[0]
+          killers[0] = key
+        }
+        context.history[key] = (context.history[key] || 0) + depth * depth
+      }
+      break
+    }
   }
   return best
 }
 
-export function findBestMove(state, difficulty = 'sedang') {
-  const config = {
-    mudah: { depth: 1, blunderChance: 0.35, pickFromTop: 6 },
-    sedang: { depth: 2, blunderChance: 0.08, pickFromTop: 3 },
-    sulit: { depth: 3, blunderChance: 0, pickFromTop: 1 },
-  }[difficulty] || { depth: 2, blunderChance: 0, pickFromTop: 1 }
-
-  const moves = orderedMoves(state)
-  if (moves.length === 0) return null
-  const maximizing = state.turn === 'w'
-  const scored = moves.map((move) => ({
-    move,
-    score: minimax(applyMove(state, move), config.depth - 1, -Infinity, Infinity, 1),
-  }))
-  scored.sort((a, b) => (maximizing ? b.score - a.score : a.score - b.score))
-
-  if (Math.random() < config.blunderChance) {
-    const pool = scored.slice(0, Math.min(config.pickFromTop, scored.length))
-    return pool[Math.floor(Math.random() * pool.length)].move
+function searchRoot(state, depth, context, previousOrder = []) {
+  const moves = orderedMoves(state, context, 0)
+  const rank = new Map(previousOrder.map((key, index) => [key, index]))
+  moves.sort((a, b) => {
+    const aRank = rank.has(a.from * 64 + a.to) ? rank.get(a.from * 64 + a.to) : 999
+    const bRank = rank.has(b.from * 64 + b.to) ? rank.get(b.from * 64 + b.to) : 999
+    return aRank - bRank
+  })
+  const scored = []
+  let alpha = -Infinity
+  for (const move of moves) {
+    let score
+    if (depth === 1) {
+      score = -quiescence(applyMove(state, move), -Infinity, Infinity, 1, context)
+    } else if (alpha === -Infinity) {
+      score = -negamax(applyMove(state, move), depth - 1, -Infinity, Infinity, 1, context)
+    } else {
+      score = -negamax(applyMove(state, move), depth - 1, -alpha - 1, -alpha, 1, context)
+      if (score > alpha) {
+        score = -negamax(applyMove(state, move), depth - 1, -Infinity, -alpha, 1, context)
+      }
+    }
+    scored.push({ move, score })
+    if (score > alpha) alpha = score
   }
-  return scored[0].move
+  scored.sort((a, b) => b.score - a.score)
+  return scored
+}
+
+export function findMoveForElo(state, elo = 1200, random = Math.random) {
+  const startedAt = Date.now()
+  const config = eloConfig(elo)
+  const legal = legalMoves(state)
+  if (legal.length === 0) return null
+  if (legal.length === 1) {
+    return { move: legal[0], score: 0, depthReached: 0, elapsedMs: Date.now() - startedAt, nodes: 1, elo: config.elo }
+  }
+  const context = {
+    deadline: startedAt + config.timeMs,
+    nodes: 0,
+    killers: [],
+    history: {},
+    timeoutError: new Error('search-timeout'),
+  }
+  let scored = null
+  let depthReached = 0
+  for (let depth = 1; depth <= config.maxDepth; depth++) {
+    if (depth > 1 && Date.now() - startedAt > config.timeMs * 0.45) break
+    try {
+      const order = scored ? scored.map(({ move }) => move.from * 64 + move.to) : []
+      const nextScored = searchRoot(state, depth, context, order)
+      scored = nextScored
+      depthReached = depth
+      if (scored[0].score > MATE_SCORE - 1000) break
+    } catch (error) {
+      if (error !== context.timeoutError) throw error
+      break
+    }
+  }
+  if (!scored) {
+    scored = orderedMoves(state).map((move) => ({ move, score: 0 }))
+    depthReached = 0
+  }
+  if (depthReached > 1 && scored.length > 1) {
+    context.deadline = Math.max(context.deadline, startedAt + config.timeMs + 150)
+    const candidates = scored.filter(({ score }) => scored[0].score - score <= 320).slice(0, 8)
+    for (const candidate of candidates) {
+      try {
+        candidate.score = -negamax(
+          applyMove(state, candidate.move), depthReached - 1, -Infinity, Infinity, 1, context,
+        )
+      } catch (error) {
+        if (error !== context.timeoutError) throw error
+        break
+      }
+    }
+    scored.sort((a, b) => b.score - a.score)
+  }
+  let chosen = scored[0]
+  if (state.fullmove <= 6 && scored[0].score < MATE_SCORE - 1000) {
+    const nearBest = scored.filter(({ move, score }) => {
+      if (scored[0].score - score > 15) return false
+      const type = move.piece.toLowerCase()
+      const toFile = move.to % 8
+      if (type === 'n' || type === 'b') return true
+      return type === 'p' && toFile >= 2 && toFile <= 5
+    }).slice(0, 5)
+    if (nearBest.length > 1) chosen = nearBest[Math.floor(random() * nearBest.length)]
+  }
+  const bestIsMate = scored[0].score > MATE_SCORE - 1000
+  if (!bestIsMate && config.blunderChance > 0 && random() < config.blunderChance) {
+    const pool = scored
+      .filter(({ score }) => scored[0].score - score <= config.blunderWindowCp && score > -MATE_SCORE + 1000)
+      .slice(0, config.blunderPool)
+    const alternatives = pool.length > 1 ? pool.slice(1) : pool
+    if (alternatives.length > 0) {
+      const weights = alternatives.map((_, index) => alternatives.length - index)
+      const total = weights.reduce((sum, weight) => sum + weight, 0)
+      let ticket = random() * total
+      for (let i = 0; i < alternatives.length; i++) {
+        ticket -= weights[i]
+        if (ticket <= 0) {
+          chosen = alternatives[i]
+          break
+        }
+      }
+    }
+  }
+  return {
+    move: chosen.move,
+    score: chosen.score,
+    bestScore: scored[0].score,
+    depthReached,
+    elapsedMs: Date.now() - startedAt,
+    nodes: context.nodes,
+    elo: config.elo,
+  }
+}
+
+export function findBestMove(state, difficulty = 'sedang') {
+  const eloByDifficulty = { mudah: 400, sedang: 1200, sulit: 2000 }
+  const elo = typeof difficulty === 'number' ? difficulty : eloByDifficulty[difficulty] || 1200
+  const result = findMoveForElo(state, elo, () => 0.99)
+  return result ? result.move : null
 }
