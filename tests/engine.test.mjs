@@ -8,6 +8,7 @@ import {
 } from '../src/story.js'
 import { STORY_DIALOGUE } from '../src/story-dialogue.js'
 import { COUNTRIES, flagEmoji, validUsername } from '../src/profile.js'
+import { classifyMove, summarizeClassifications } from '../src/chess/classify.js'
 
 let passed = 0
 function check(name, fn) {
@@ -307,5 +308,57 @@ check('username dan flag tervalidasi', () => {
   assert.equal(flagEmoji('ID'), '🇮🇩')
 })
 
+
+function classifyUci(fen, uci, ply = 12) {
+  const state = stateFromFen(fen)
+  const move = legalMoves(state).find(
+    (m) => m.from === squareIndex(uci.slice(0, 2)) && m.to === squareIndex(uci.slice(2, 4)),
+  )
+  assert.ok(move, uci)
+  return classifyMove(state, move, ply)
+}
+
+check('klasifikasi brilliant untuk pengorbanan gajah Greek gift', () => {
+  const result = classifyUci(
+    'r1bq1rk1/ppp2ppp/2n1pn2/3p4/3P4/2NBPN2/PP3PPP/R1BQ1RK1 w - - 0 1', 'd3h7', 12,
+  )
+  assert.equal(result.kind, 'brilliant')
+  assert.equal(result.badge, '!!')
+})
+
+check('klasifikasi blunder untuk menteri digantung ke pion', () => {
+  const result = classifyUci('4k3/8/2p5/8/8/8/8/3QK3 w - - 0 1', 'd1d5')
+  assert.equal(result.kind, 'blunder')
+  assert.equal(result.badge, '??')
+  assert.ok(result.loss > 300)
+})
+
+check('klasifikasi best untuk mengambil menteri gratis', () => {
+  const result = classifyUci('4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1', 'e4d5')
+  assert.ok(['best', 'great', 'brilliant'].includes(result.kind), result.kind)
+  assert.ok(result.loss <= 35)
+})
+
+check('klasifikasi book untuk e4 di langkah pertama', () => {
+  const state = initialState()
+  const move = legalMoves(state).find(
+    (m) => m.from === squareIndex('e2') && m.to === squareIndex('e4'),
+  )
+  const result = classifyMove(state, move, 0)
+  assert.equal(result.kind, 'book')
+})
+
+check('ringkasan klasifikasi menghitung akurasi per pemain', () => {
+  const summary = summarizeClassifications([
+    { kind: 'brilliant', color: 'w', accuracy: 100 },
+    { kind: 'blunder', color: 'w', accuracy: 10 },
+    { kind: 'book', color: 'b', accuracy: 100 },
+    null,
+  ])
+  assert.equal(summary.w.counts.brilliant, 1)
+  assert.equal(summary.w.counts.blunder, 1)
+  assert.equal(summary.w.accuracy, 55)
+  assert.equal(summary.b.accuracy, 100)
+})
 
 console.log(`\n${passed} tes lolos semua.`)
